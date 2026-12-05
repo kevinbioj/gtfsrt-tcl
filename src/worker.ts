@@ -156,7 +156,7 @@ while (true) {
 					? vehicleActivity.MonitoredVehicleJourney.MonitoredCall.Order
 					: firstJourneyCall.Order;
 				stopId = atStop
-					? vehicleActivity.MonitoredVehicleJourney.MonitoredCall.StopPointRef.value
+					? parseSiriRef(vehicleActivity.MonitoredVehicleJourney.MonitoredCall.StopPointRef.value)
 					: firstJourneyCall.StopPointRef;
 			}
 
