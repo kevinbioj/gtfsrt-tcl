@@ -6,6 +6,7 @@ import { match, P } from "ts-pattern";
 import { REFRESH_INTERVAL } from "./config.js";
 import { useRealtimeStore } from "./gtfs-rt/use-realtime-store.js";
 import { fetchEstimatedTimetable } from "./siri-lite/estimated-timetable.js";
+import type { VehicleMonitoringResponse } from "./siri-lite/responses.js";
 import { fetchVehicleMonitoring } from "./siri-lite/vehicle-monitoring.js";
 import type { RealtimeSnapshot } from "./types.js";
 import { tripEntityId, vehicleEntityId } from "./utils/entity-ids.js";
@@ -25,6 +26,59 @@ store.flush = () => {
 
 	parentPort?.postMessage(message);
 };
+
+type VehicleActivity = VehicleMonitoringResponse["VehicleMonitoringDelivery"][number]["VehicleActivity"][number];
+
+/**
+ * Le trip update d'une course que le Vehicle Monitoring suit mais pour laquelle l'Estimated Timetable
+ * n'annonce aucun horaire : son dernier arrêt atteint (`MonitoredCall`), décalé du retard du véhicule.
+ *
+ * L'Estimated Timetable cesse d'annoncer les arrêts dont l'heure théorique est passée, puis retire la
+ * course entière passé son heure théorique d'arrivée au terminus, qu'elle soit arrivée ou non : un
+ * véhicule en retard finit sa course sans le moindre arrêt à venir. Le Vehicle Monitoring, lui, le
+ * suit jusqu'au bout, avec un retard qui concorde à la minute près avec celui de l'Estimated
+ * Timetable tant que celui-ci en parle. Un seul arrêt suffit : le retard se propage aux suivants,
+ * comme le prévoit GTFS-RT.
+ *
+ * Un véhicule `AT_ORIGIN` n'a pas commencé sa course, et son retard n'apprend rien : il est écarté.
+ */
+function monitoredCallTripUpdate(
+	vehicleActivity: VehicleActivity,
+	tripId: string,
+): GtfsRealtime.transit_realtime.ITripUpdate | undefined {
+	const { MonitoredCall, Delay, VehicleStatus, LineRef, DirectionRef } = vehicleActivity.MonitoredVehicleJourney;
+	if (VehicleStatus === "AT_ORIGIN" || Delay === undefined) return undefined;
+
+	let delay: number;
+	try {
+		delay = Math.round(Temporal.Duration.from(Delay).total("seconds"));
+	} catch {
+		return undefined;
+	}
+
+	// L'heure de départ seule, pour l'arrivée aussi : c'est celle du GTFS, alors que l'arrivée théorique
+	// du `MonitoredCall` tombe souvent quelques secondes APRÈS le départ — un arrêt incohérent.
+	const time = Math.floor(Temporal.Instant.from(MonitoredCall.AimedDepartureTime).epochMilliseconds / 1000) + delay;
+
+	return {
+		stopTimeUpdate: [
+			{
+				arrival: { time, delay },
+				departure: { time, delay },
+				stopId: parseSiriRef(MonitoredCall.StopPointRef.value),
+				stopSequence: MonitoredCall.Order,
+				scheduleRelationship: GtfsRealtime.transit_realtime.TripUpdate.StopTimeUpdate.ScheduleRelationship.SCHEDULED,
+			},
+		],
+		timestamp: Math.floor(Temporal.Instant.from(vehicleActivity.RecordedAtTime).epochMilliseconds / 1000),
+		trip: {
+			routeId: parseSiriRef(LineRef.value),
+			directionId: DirectionRef.value === "outbound" ? 0 : 1,
+			tripId,
+			scheduleRelationship: GtfsRealtime.transit_realtime.TripDescriptor.ScheduleRelationship.SCHEDULED,
+		},
+	};
+}
 
 console.log("|> Worker started, starting update loop");
 
@@ -141,6 +195,12 @@ while (true) {
 			const tripId = extractTripId(
 				vehicleActivity.MonitoredVehicleJourney.FramedVehicleJourneyRef.DatedVehicleJourneyRef,
 			);
+
+			// L'Estimated Timetable n'annonce rien de cette course : c'est le Vehicle Monitoring qui en parle.
+			if (tripId !== undefined && !firstCallByJourney.has(tripId)) {
+				const tripUpdate = monitoredCallTripUpdate(vehicleActivity, tripId);
+				if (tripUpdate !== undefined) store.tripUpdates.set(tripEntityId(tripId), tripUpdate);
+			}
 
 			const firstJourneyCall = tripId !== undefined ? firstCallByJourney.get(tripId) : undefined;
 			let currentStatus: GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus | undefined;

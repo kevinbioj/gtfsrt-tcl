@@ -86,6 +86,8 @@ export type VehicleMonitoringResponse = {
 					value: string;
 				};
 				Delay: string;
+				/** `IN_PROGRESS`, `AT_ORIGIN`… — absent pour certains véhicules, les tramways notamment. */
+				VehicleStatus?: string;
 				MonitoredCall: {
 					AimedDepartureTime: string;
 					StopPointRef: {
