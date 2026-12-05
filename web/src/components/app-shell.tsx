@@ -1,7 +1,7 @@
 import type { FeedClock } from "@dto";
 import { Link, Outlet } from "@tanstack/react-router";
 import { cn } from "cn";
-import { MapPinnedIcon, RouteIcon, TriangleAlertIcon } from "lucide-react";
+import { ChartGanttIcon, MapPinnedIcon, RouteIcon, TriangleAlertIcon } from "lucide-react";
 
 import tclLogo from "@/assets/tcl.png";
 import { formatClock, formatDate } from "@/lib/format";
@@ -11,6 +11,7 @@ const NAV = [
 	{ to: "/alerts", label: "Alertes de service", icon: TriangleAlertIcon, count: "uncheckedAlerts" },
 	{ to: "/modifications", label: "Modifications", icon: RouteIcon, count: "modifications" },
 	{ to: "/stops", label: "Arrêts provisoires", icon: MapPinnedIcon, count: "provisionalStops" },
+	{ to: "/timeline", label: "Timeline voitures", icon: ChartGanttIcon, count: null },
 ] as const;
 
 /** Un flux et l'heure à laquelle il a été réassemblé pour la dernière fois. */
@@ -63,7 +64,7 @@ export function AppShell() {
 						>
 							<item.icon aria-hidden="true" className="size-[18px]" strokeWidth={1.8} />
 							<span className="flex-1">{item.label}</span>
-							<span className="font-mono text-xs">{status?.counts[item.count] ?? ""}</span>
+							<span className="font-mono text-xs">{item.count === null ? "" : (status?.counts[item.count] ?? "")}</span>
 						</Link>
 					))}
 				</div>

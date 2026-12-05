@@ -11,6 +11,8 @@ import {
 	ADMIN_USERNAME,
 	DETOURS_DB_PATH,
 	GTFS_CHECK_INTERVAL,
+	HISTORY_DB_PATH,
+	HISTORY_POSITION_MAX_AGE,
 	LINE_CARTRIDGES_DIR,
 	PORT,
 	PYSAE_FEEDS,
@@ -29,12 +31,15 @@ import { useDetourStore } from "./detours/store.js";
 import { createFeed } from "./gtfs-rt/create-feed.js";
 import { handleRequest } from "./gtfs-rt/handle-request.js";
 import { postProcessTripUpdates } from "./gtfs-rt/post-process.js";
+import { resolveServiceRun, type ServiceDay, type ServiceRun, serviceDays } from "./gtfs-rt/scheduled-trips.js";
 import { useChangeTracker } from "./gtfs-rt/track-changes.js";
-import { useServiceAlerts } from "./gtfs-rt/use-service-alerts.js";
+import { isCancelled, useServiceAlerts } from "./gtfs-rt/use-service-alerts.js";
+import { deviatesFromSchedule, useServiceHistory, type VehicleObservation } from "./gtfs-rt/use-service-history.js";
 import { useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
 import { mergeRealtime, usePysaeFeeds } from "./pysae/use-pysae-feeds.js";
 import { useRoadGraph } from "./routing/road-graph.js";
 import type { FeedData, PublishedFeeds, RealtimeSnapshot } from "./types.js";
+import { voitureOf } from "./utils/voiture.js";
 
 console.log(` ,----.,--------.,------.,---.        ,------.,--------. ,--------.,-----.,--.
 '  .-./'--.  .--'|  .---'   .-',-----.|  .--. '--.  .--' '--.  .--'  .--./|  |
@@ -74,6 +79,11 @@ const feedGeneratedAt = {
 };
 
 const staticGtfs = await useStaticGtfs(STATIC_GTFS_URL, GTFS_CHECK_INTERVAL, () => refresh());
+// L'historique des voitures : chaque journée telle que le GTFS la prévoyait, et ce qu'il est advenu de
+// ses courses (cf. `useServiceHistory`). La journée se planifie dès maintenant : l'interface la montre
+// avant même le premier relevé.
+const serviceHistory = useServiceHistory(HISTORY_DB_PATH, staticGtfs);
+serviceHistory.plan(Math.floor(Date.now() / 1000));
 const detourStore = useDetourStore(DETOURS_DB_PATH);
 // Les modifications se rebâtissent à chaque relevé d'infos trafic, chaque minute, et après chaque
 // saisie : c'est ce qui tient à jour celles qui valent, et les arrêts à sauter. Le premier relevé se
@@ -164,9 +174,83 @@ function publish() {
 		};
 		feedGeneratedAt.tripUpdates = nowSeconds;
 		feedGeneratedAt.serviceAlerts = nowSeconds;
+
+		observeHistory(tripUpdates, vehiclePositions, nowSeconds);
 	} catch (cause) {
 		console.error("✘ Failed to publish feeds:", cause);
 	}
+}
+
+/**
+ * Ce que l'historique des voitures retient de ce qui vient de se publier : les véhicules sur leur course,
+ * et les courses qui annoncent un écart à l'horaire. C'est ce qui sort qu'il lit — SIRI Lite et Pysae
+ * réunis, chaque course rapportée à sa journée de service —, et non ce que chaque source raconte.
+ */
+function observeHistory(
+	tripUpdates: ReadonlyMap<string, GtfsRealtime.transit_realtime.ITripUpdate>,
+	vehiclePositions: ReadonlyMap<string, GtfsRealtime.transit_realtime.IVehiclePosition>,
+	nowSeconds: number,
+) {
+	const gtfs = staticGtfs.data;
+	if (gtfs.trips.size === 0) return;
+	const days = serviceDays(gtfs, [-1, 0, 1]);
+
+	const observations: VehicleObservation[] = [];
+	for (const position of vehiclePositions.values()) {
+		const observation = observationOf(position, days, nowSeconds);
+		if (observation !== undefined) observations.push(observation);
+	}
+	serviceHistory.observeVehicles(observations, nowSeconds);
+
+	const midnights = new Map(days.map((day) => [day.date, day.midnight]));
+	const deviating: ServiceRun[] = [];
+	for (const tripUpdate of tripUpdates.values()) {
+		const tripId = tripUpdate.trip?.tripId;
+		const date = tripUpdate.trip?.startDate;
+		if (!tripId || !date || voitureOf(tripId) === undefined) continue;
+		const midnight = midnights.get(date);
+		if (midnight === undefined) continue;
+		if (deviatesFromSchedule(tripUpdate, () => gtfs.tripStopSequences.get(tripId), midnight))
+			deviating.push({ tripId, date });
+	}
+	serviceHistory.observeRealtime(deviating, nowSeconds);
+}
+
+/**
+ * Ce que l'historique des voitures retient d'une position publiée sur une course : le véhicule par son
+ * numéro de parc, le quai où on le situe et son rang, s'il y est arrêté, et l'instant de la position.
+ * `undefined` pour un véhicule sans course, sans numéro de parc (« UNKNOWN_ », cf. `usePysaeFeeds`), dont
+ * la position date (cf. {@link HISTORY_POSITION_MAX_AGE}), ou sur une course dont la voiture ne se lit
+ * pas. Pysae date ses courses ; celles de SIRI Lite se rapportent à leur journée comme leurs trip updates
+ * (cf. `postProcessTripUpdates`), d'après l'instant de la position.
+ */
+function observationOf(
+	position: GtfsRealtime.transit_realtime.IVehiclePosition,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): VehicleObservation | undefined {
+	const tripId = position.trip?.tripId;
+	if (!tripId || voitureOf(tripId) === undefined) return undefined;
+	const vehicleId = position.vehicle?.id?.split(":").at(-1);
+	if (!vehicleId || vehicleId.startsWith("UNKNOWN_")) return undefined;
+	const timestamp = Number(position.timestamp ?? 0) || null;
+	if (timestamp !== null && nowSeconds - timestamp > HISTORY_POSITION_MAX_AGE) return undefined;
+
+	const startDate = position.trip?.startDate;
+	const run =
+		startDate && /^\d{8}$/.test(startDate)
+			? { tripId, date: startDate }
+			: resolveServiceRun(staticGtfs.data, days, tripId, timestamp ?? nowSeconds, { exact: true });
+	if (run === undefined) return undefined;
+
+	return {
+		run,
+		vehicleId,
+		stopId: position.stopId || null,
+		stopSequence: typeof position.currentStopSequence === "number" ? position.currentStopSequence : null,
+		stoppedAt: position.currentStatus === GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus.STOPPED_AT,
+		timestamp,
+	};
 }
 
 /** Après une saisie dans l'administration, qui a déjà réindexé : les déviations, puis les feeds. */
@@ -175,6 +259,20 @@ function rebuild() {
 	publish();
 	// Une dépublication programmée a pu être saisie, déplacée ou retirée.
 	alertPublication.scheduleUnpublication();
+	syncHistory();
+}
+
+/**
+ * L'historique des voitures suit les modifications : la journée planifiée — un GTFS rechargé la
+ * réécrit —, et les courses qu'une modification annule, au dernier état avant leur départ.
+ */
+function syncHistory() {
+	const nowSeconds = Math.floor(Date.now() / 1000);
+	serviceHistory.plan(nowSeconds);
+	serviceHistory.recordCancellations(
+		(tripId, midnight) => isCancelled(modificationIndex.cancelIndex, staticGtfs.data, tripId, midnight),
+		nowSeconds,
+	);
 }
 
 /** Réindexation complète : à chaque relevé d'infos trafic, à chaque minute, et au rechargement du GTFS. */
@@ -214,6 +312,7 @@ if (ADMIN_USERNAME && ADMIN_PASSWORD) {
 			modificationIndex,
 			roadGraph,
 			cartridges: lineCartridges,
+			history: serviceHistory,
 			receivedAlert: (alertNumber) =>
 				serviceAlerts.entities.find((alert) => alert.alertNumber === alertNumber)?.entity.alert ?? undefined,
 			feedStatus: () => ({

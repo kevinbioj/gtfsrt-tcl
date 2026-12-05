@@ -2,6 +2,7 @@ import type {
 	AlertDto,
 	AlertInputDto,
 	AllStopsDto,
+	CourseDetailDto,
 	DepartureDayDto,
 	LabelAssignmentDto,
 	LabelDto,
@@ -16,6 +17,7 @@ import type {
 	RouteDto,
 	StatusDto,
 	StopReferencesDto,
+	TimelineDto,
 } from "@dto";
 import { keepPreviousData, queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -37,6 +39,8 @@ export const keys = {
 	provisionalStops: ["provisional-stops"] as const,
 	stopReferences: ["stop-references"] as const,
 	allStops: ["stops", "all"] as const,
+	timeline: (date: string | null, routeId: string | null) => ["timeline", date ?? "", routeId ?? ""] as const,
+	course: (courseId: number) => ["timeline", "course", courseId] as const,
 };
 
 export function useStatus() {
@@ -145,6 +149,39 @@ export function useStopReferences() {
 	});
 }
 
+/**
+ * Une journée de l'historique des voitures, vue d'une ligne (`null` : aujourd'hui, la première ligne).
+ * Celle du jour se relit au fil des relevés ; une journée passée ne bouge plus, mais une ligne qu'on
+ * change garde la précédente à l'écran le temps d'arriver.
+ */
+export function useTimeline(date: string | null, routeId: string | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.timeline(date, routeId),
+		queryFn: () => {
+			const query = new URLSearchParams();
+			if (date !== null) query.set("date", date);
+			if (routeId !== null) query.set("routeId", routeId);
+			return api<TimelineDto>(`/timeline?${query}`);
+		},
+		refetchInterval: live ? 30_000 : false,
+		placeholderData: keepPreviousData,
+	});
+}
+
+/**
+ * Une course de l'historique dans le détail (`null` : aucune). Celle d'une journée en cours se relit au
+ * fil des relevés, comme la frise : ses passages s'allongent.
+ */
+export function useCourseDetail(courseId: number | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.course(courseId ?? 0),
+		queryFn: () => api<CourseDetailDto>(`/timeline/courses/${courseId}`),
+		enabled: courseId !== null,
+		refetchInterval: live ? 30_000 : false,
+		retry: false,
+	});
+}
+
 export function useAllStops() {
 	return useQuery({ queryKey: keys.allStops, queryFn: () => api<AllStopsDto>("/stops/all"), staleTime: 5 * 60_000 });
 }
@@ -237,6 +274,25 @@ export function useSetManual() {
 		mutationFn: ({ uid, active }: { uid: number; active: boolean }) =>
 			api<MessageDto>(`/modifications/${uid}/manual`, { method: "PUT", body: { active } }),
 		onSuccess: () => invalidate(),
+		onError: reportError,
+	});
+}
+
+/**
+ * Retire un véhicule d'une course de l'historique : son affectation et ses passages s'effacent, et il n'y
+ * sera plus inscrit. La frise et le détail de la course se relisent.
+ */
+export function useDismissCourseVehicle() {
+	const client = useQueryClient();
+	return useMutation({
+		mutationFn: ({ courseId, vehicleId }: { courseId: number; vehicleId: string }) =>
+			api<MessageDto>(`/timeline/courses/${courseId}/vehicles/${encodeURIComponent(vehicleId)}`, {
+				method: "DELETE",
+			}),
+		onSuccess: (result) => {
+			toast.success(result.message);
+			return client.invalidateQueries({ queryKey: ["timeline"] });
+		},
 		onError: reportError,
 	});
 }

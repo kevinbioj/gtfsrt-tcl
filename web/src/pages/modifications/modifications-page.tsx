@@ -32,7 +32,8 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { modificationId, searchable } from "@/lib/format";
+import { modificationId } from "@/lib/format";
+import { matchesSearch, modificationHaystack } from "@/lib/modification-search";
 import { useBulk, useLabels, useModifications, useRoutes, useSetManual } from "@/lib/queries";
 import { useSearchText } from "@/lib/search-text";
 
@@ -47,27 +48,6 @@ export const TABS: { value: ModificationTab; label: string; states: Modification
 	{ value: "planned", label: "Planifiées", states: ["planned"] },
 	{ value: "off", label: "Non publiées", states: ["off"] },
 ];
-
-/**
- * Ce qu'une recherche peut trouver d'une modification : son identifiant, ses arrêts, ses tracés, ses
- * alertes, ses étiquettes.
- */
-function haystack(row: ModificationSummaryDto, labels: ReadonlyMap<number, LabelDto>): string {
-	return searchable(
-		[
-			modificationId(row.uid),
-			String(row.uid),
-			row.description ?? "",
-			row.line.line,
-			...row.headsigns,
-			row.fromStop ?? "",
-			row.toStop ?? "",
-			...row.patternLabels,
-			...row.alerts.flatMap((alert) => [alert.alertNumber, alert.headerText]),
-			...row.labelIds.map((labelId) => labels.get(labelId)?.name ?? ""),
-		].join(" "),
-	);
-}
 
 /**
  * Le tableau des modifications : chacune avec son état de publication, et l'interrupteur qui l'active
@@ -102,9 +82,7 @@ export function ModificationsPage() {
 	}, [rows, routes.data]);
 	// La ligne et la recherche d'abord : les étiquettes se comptent là-dessus, comme les onglets.
 	const searched = rows.filter(
-		(row) =>
-			(line === "all" || row.routeId === line) &&
-			(query.length === 0 || haystack(row, labels).includes(searchable(query))),
+		(row) => (line === "all" || row.routeId === line) && matchesSearch(modificationHaystack(row, labels), query),
 	);
 	const labelOptions = [...labels.values()]
 		.map((entry) => ({

@@ -102,6 +102,11 @@ export type StaticGtfs = {
 	/** routeId → nom commercial de la ligne (`route_short_name`) : « C1 », « T3 ». */
 	routeNames: Map<string, string>;
 	/**
+	 * routeId → nom long de la ligne (`route_long_name`) : « Gare Part-Dieu V.Merle - Cuire ». Une ligne
+	 * qui n'en déclare pas n'y figure pas.
+	 */
+	routeLongNames: Map<string, string>;
+	/**
 	 * routeId → couleurs de la ligne (`route_color`, `route_text_color`), en « #RRGGBB ». Une ligne qui
 	 * n'en déclare pas n'y figure pas.
 	 */
@@ -185,6 +190,7 @@ export function emptyGtfs(): StaticGtfs {
 		routePatterns: new Map(),
 		tripPatterns: new Map(),
 		routeNames: new Map(),
+		routeLongNames: new Map(),
 		routeColors: new Map(),
 		routeSortOrders: new Map(),
 		routeAgencies: new Map(),

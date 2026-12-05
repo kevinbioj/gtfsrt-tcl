@@ -9,6 +9,14 @@ export class ApiError extends Error {
 }
 
 /**
+ * L'adresse d'une ressource de l'API d'administration, pour un lien que le navigateur suit lui-même —
+ * un fichier à télécharger. Relative à la racine de l'interface (cf. `<base>`), préfixe du proxy compris.
+ */
+export function apiUrl(path: string): string {
+	return new URL(`api${path}`, document.baseURI).href;
+}
+
+/**
  * Un appel à l'API d'administration. L'authentification est celle de la page : le navigateur renvoie
  * de lui-même les identifiants qu'on lui a donnés pour l'interface. L'adresse est relative à la racine
  * de l'interface (cf. `<base>`), préfixe du proxy compris.

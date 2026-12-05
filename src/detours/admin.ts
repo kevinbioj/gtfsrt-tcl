@@ -5,7 +5,7 @@ import GtfsRealtime from "gtfs-realtime-bindings";
 import { type Context, Hono } from "hono";
 import { basicAuth } from "hono/basic-auth";
 
-import { ADMIN_UI_DIR, ROAD_ROUTING_MAX_EXPANSIONS, ROAD_SMOOTHING_TOLERANCE, ROAD_SNAP_RADIUS } from "../config.js";
+import { ADMIN_UI_DIR, ROAD_ROUTING_MAX_EXPANSIONS, ROAD_SNAP_RADIUS } from "../config.js";
 import { serviceDay } from "../gtfs-rt/scheduled-trips.js";
 import {
 	type AlertPeriod,
@@ -19,6 +19,7 @@ import {
 	periodsOverlap,
 	publishedPeriods,
 } from "../gtfs-rt/use-service-alerts.js";
+import type { HistoryCourse, HistoryLine, ServiceHistory } from "../gtfs-rt/use-service-history.js";
 import {
 	courseKey,
 	normalizeStopName,
@@ -34,6 +35,7 @@ import type {
 	AlertDto,
 	AlertPhase,
 	AlertPublication,
+	CourseDetailDto,
 	DepartureDayDto,
 	DepartureDto,
 	FeedClock,
@@ -46,10 +48,14 @@ import type {
 	RouteDto,
 	StatusDto,
 	StopGroupDto,
+	TimelineCourseDto,
+	TimelineDto,
+	TimelineLineDto,
 	TripSetDto,
 } from "./admin-dto.js";
 import { deduceBounds, overlappingSegments, removesStops, type SegmentBounds } from "./bounds.js";
 import { countSelectableTrips } from "./build-entities.js";
+import { csvFile, gtfsTime, localClock } from "./csv.js";
 import type { LineCartridges } from "./line-cartridges.js";
 import { collides, type ModificationIndex, type ResolvedAlert, type ResolvedModification } from "./modifications.js";
 import {
@@ -132,6 +138,8 @@ export type AdminDependencies = {
 	roadGraph: RoadGraphHandle;
 	/** Les pictogrammes des lignes. */
 	cartridges: LineCartridges;
+	/** L'historique des voitures, journée par journée (cf. `useServiceHistory`). */
+	history: ServiceHistory;
 	/** L'alerte telle que le flux amont la donne, avant toute réécriture — `undefined` hors du flux. */
 	receivedAlert: (alertNumber: string) => GtfsRealtime.transit_realtime.IAlert | undefined;
 	/** Quand chaque flux a été réassemblé et modifié pour la dernière fois, et l'âge du GTFS. */
@@ -195,8 +203,8 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const gtfs = deps.gtfs.data;
 		const now = Temporal.Now.instant();
 		const modifications = [...deps.modificationIndex.modifications.values()]
-			.sort((a, b) => compareRows(a, b, gtfs))
-			.map((modification) => summarize(modification, deps, now));
+			.map((modification) => summarize(modification, deps, now))
+			.sort((a, b) => compareRows(a, b, gtfs));
 		return c.json({ modifications });
 	});
 
@@ -797,7 +805,6 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const route = routeOnRoad(graph, from, to, {
 			snapRadius: ROAD_SNAP_RADIUS,
 			maxExpansions: ROAD_ROUTING_MAX_EXPANSIONS,
-			smoothingTolerance: ROAD_SMOOTHING_TOLERANCE,
 		});
 
 		if ("failure" in route) {
@@ -813,6 +820,129 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 			distance: Math.round(route.distance * 1000),
 			fromOffset: Math.round(route.from.offset * 1000),
 			toOffset: Math.round(route.to.offset * 1000),
+		});
+	});
+
+	/**
+	 * Une journée de l'historique des voitures, vue d'une ligne : ses courses et celles de ses voitures,
+	 * et ce qu'il en est advenu. `date` (« AAAA-MM-JJ ») vaut aujourd'hui par défaut, `routeId` la
+	 * première ligne du réseau. Tout se lit dans l'historique, rien dans le GTFS chargé : une journée
+	 * passée se montre telle qu'elle était prévue, quoi qu'en dise le GTFS depuis.
+	 */
+	admin.get("/api/timeline", (c) => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return c.json({ code: 400, message: "Date « AAAA-MM-JJ » attendue." }, 400);
+
+		const now = nowSeconds();
+		const date = requested ?? Temporal.Now.plainDateISO(TIME_ZONE).toString();
+		const dates = deps.history.dates().map(isoDate);
+		const day = deps.history.day(date.replaceAll("-", ""), c.req.query("routeId") ?? null, now);
+		if (day === undefined)
+			return c.json({ date, midnight: null, now, dates, lines: [], routeId: null, courses: [] } satisfies TimelineDto);
+
+		return c.json({
+			date,
+			midnight: day.midnight,
+			now,
+			dates,
+			lines: day.lines.map(timelineLineOf),
+			routeId: day.routeId,
+			courses: day.courses.map(timelineCourseOf),
+		} satisfies TimelineDto);
+	});
+
+	/**
+	 * Une course de l'historique dans le détail : ce qu'en montre la frise, et les passages réels de
+	 * chaque véhicule aux arrêts, à comparer à l'horaire théorique.
+	 */
+	admin.get("/api/timeline/courses/:courseId", (c) => {
+		const courseId = Number(c.req.param("courseId"));
+		const detail = Number.isInteger(courseId) ? deps.history.course(courseId, nowSeconds()) : undefined;
+		if (detail === undefined) return c.json({ code: 404, message: "Course inconnue de l'historique." }, 404);
+
+		return c.json({
+			date: isoDate(detail.date),
+			midnight: detail.midnight,
+			now: nowSeconds(),
+			line: timelineLineOf(detail.line),
+			course: timelineCourseOf(detail.course),
+			passages: Object.fromEntries(detail.passages),
+		} satisfies CourseDetailDto);
+	});
+
+	/**
+	 * Une journée de l'historique des voitures en CSV, une course par ligne : toutes les lignes, ou la
+	 * seule `routeId`. `date` (« AAAA-MM-JJ ») vaut aujourd'hui par défaut. Les heures de course sont
+	 * celles du GTFS (« 25:10 »), celles des véhicules à l'heure locale.
+	 */
+	admin.get("/api/timeline/export", (c) => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return c.json({ code: 400, message: "Date « AAAA-MM-JJ » attendue." }, 400);
+		const date = requested ?? Temporal.Now.plainDateISO(TIME_ZONE).toString();
+		const only = c.req.query("routeId") ?? null;
+		const now = nowSeconds();
+
+		const serviceDate = date.replaceAll("-", "");
+		const first = deps.history.day(serviceDate, only, now);
+		if (first === undefined) return c.json({ code: 404, message: "Journée absente de l'historique." }, 404);
+		if (only !== null && first.routeId !== only)
+			return c.json({ code: 404, message: "Ligne absente de cette journée." }, 404);
+
+		// La frise d'une ligne montre aussi les courses de ses voitures sur d'autres lignes : chacune ne
+		// s'exporte qu'avec la sienne.
+		const lines = only === null ? first.lines : first.lines.filter((line) => line.routeId === only);
+		const rows = lines.flatMap((line) => {
+			const day = line.routeId === first.routeId ? first : deps.history.day(serviceDate, line.routeId, now);
+			return (day?.courses ?? [])
+				.filter((course) => course.routeId === line.routeId)
+				.sort((a, b) => a.directionId - b.directionId || a.departure - b.departure)
+				.map((course) => {
+					const riders = course.vehicles.filter((vehicle) => vehicle.rode);
+					const voiture = voitureDtoOf(course.blockId);
+					return [
+						line.name,
+						String(course.directionId),
+						voiture?.group ?? "",
+						voiture?.number ?? "",
+						course.tripId,
+						course.origin,
+						gtfsTime(course.departure),
+						gtfsTime(course.arrival),
+						course.destination,
+						COURSE_STATUS_LABELS[course.status],
+						riders.length > 1 ? riders.map((rider) => rider.vehicleId).join(" → ") : (course.vehicleId ?? ""),
+						course.vehicles
+							.map(
+								(vehicle) =>
+									`${vehicle.vehicleId} (${localClock(vehicle.firstSeenAt)}–${localClock(vehicle.lastSeenAt)})`,
+							)
+							.join(", "),
+						course.cancellation === null ? "" : "Modification",
+						course.realtimeSeen ? "oui" : "non",
+					];
+				});
+		});
+		const suffix = only === null ? "" : `-${only}`;
+		return csvFile(c, `voitures-${date}${suffix}.csv`, TIMELINE_CSV_HEADER, rows);
+	});
+
+	/**
+	 * Retire un véhicule d'une course de l'historique : une affectation fausse, que la source a soufflée.
+	 * Elle s'efface avec ses passages, et le véhicule n'y sera plus inscrit (cf. `dismissVehicle`).
+	 */
+	admin.delete("/api/timeline/courses/:courseId/vehicles/:vehicleId", (c) => {
+		const courseId = Number(c.req.param("courseId"));
+		const vehicleId = c.req.param("vehicleId");
+		if (!Number.isInteger(courseId)) return c.json({ code: 404, message: "Course inconnue de l'historique." }, 404);
+
+		if (!deps.history.dismissVehicle(courseId, vehicleId, nowSeconds()))
+			return c.json({ code: 404, message: `Le véhicule ${vehicleId} n'est pas inscrit sur cette course.` }, 404);
+
+		return c.json({
+			code: 200,
+			message: `Véhicule ${vehicleId} retiré de la course : il n'y sera plus inscrit.`,
 		});
 	});
 
@@ -876,6 +1006,60 @@ function adminPage(): string | undefined {
 	return page;
 }
 
+/** Une ligne de l'historique, telle que l'interface la montre ; une ligne sans couleur prend la neutre. */
+function timelineLineOf(line: HistoryLine): TimelineLineDto {
+	return {
+		routeId: line.routeId,
+		line: line.name,
+		longName: line.longName,
+		color: line.color ?? NEUTRAL_LINE.color,
+		textColor: line.textColor ?? NEUTRAL_LINE.textColor,
+	};
+}
+
+/** Une course de l'historique, telle que l'interface la montre. */
+function timelineCourseOf({ blockId, vehicleId, ...course }: HistoryCourse): TimelineCourseDto {
+	return { ...course, block: voitureDtoOf(blockId), vehicle: vehicleId };
+}
+
+/** « T7:08 », tel que l'historique range la voiture (cf. `voitureOf`), se lit groupe « T7 », voiture « 08 ». */
+function voitureDtoOf(blockId: string | null): { group: string; number: string } | null {
+	if (blockId === null) return null;
+	const separator = blockId.lastIndexOf(":");
+	return { group: blockId.slice(0, separator), number: blockId.slice(separator + 1) };
+}
+
+/** « 20261129 », comme le GTFS l'écrit, se lit « 2026-11-29 ». */
+function isoDate(date: string): string {
+	return `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+}
+
+/** L'état d'une course, tel qu'il s'écrit dans les exports — comme dans la frise. */
+const COURSE_STATUS_LABELS: Record<HistoryCourse["status"], string> = {
+	planned: "Planifiée",
+	running: "En cours",
+	done: "Réalisée",
+	cancelled: "Annulée",
+	unobserved: "Sans donnée",
+};
+
+const TIMELINE_CSV_HEADER = [
+	"Ligne",
+	"Sens",
+	"Groupe de lignes",
+	"Voiture",
+	"ID course",
+	"Terminus de départ",
+	"Départ",
+	"Arrivée",
+	"Terminus d'arrivée",
+	"Statut",
+	"Véhicule",
+	"Véhicules vus",
+	"Suppression",
+	"Temps réel reçu",
+];
+
 function nowSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
@@ -900,18 +1084,21 @@ function patternsFor(gtfs: StaticGtfs, routeId: string, directionId: number): Ro
 }
 
 /**
- * Par ligne, dans l'ordre du réseau, puis par sens ; en vigueur d'abord au sein d'un même sens. Le
- * reste du rangement — onglets, groupes, tri choisi — se fait dans l'interface.
+ * Par ligne, dans l'ordre du réseau, puis par titre (les modifications sans titre en dernier), puis par
+ * direction. Le reste du rangement — onglets, groupes, filtres — se fait dans l'interface.
  */
 function compareRows(
-	a: { routeId: string; directionId: number; active: boolean },
-	b: { routeId: string; directionId: number; active: boolean },
+	a: { routeId: string; description: string | null; headsigns: string[] },
+	b: { routeId: string; description: string | null; headsigns: string[] },
 	gtfs: StaticGtfs,
 ): number {
 	if (a.routeId !== b.routeId) return compareLines(gtfs, a.routeId, b.routeId);
-	if (a.directionId !== b.directionId) return a.directionId - b.directionId;
-	if (a.active !== b.active) return a.active ? -1 : 1;
-	return 0;
+	const compare = (x: string, y: string) => x.localeCompare(y, "fr", { numeric: true, sensitivity: "base" });
+	return (
+		Number(!a.description) - Number(!b.description) ||
+		compare(a.description ?? "", b.description ?? "") ||
+		compare(a.headsigns.join(" / "), b.headsigns.join(" / "))
+	);
 }
 
 /** Le nom commercial d'une ligne (« F7 », « Métro »), ou à défaut le bout de son identifiant. */

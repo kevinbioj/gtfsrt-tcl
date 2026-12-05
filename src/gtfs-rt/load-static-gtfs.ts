@@ -80,11 +80,12 @@ export async function loadGtfs(url: string): Promise<{ data: ParsedGtfs; signatu
 		const routesCsv = take("routes.txt");
 		const {
 			names: routeNames,
+			longNames: routeLongNames,
 			colors: routeColors,
 			sortOrders: routeSortOrders,
 			agencies: routeAgencies,
 		} = routesCsv === undefined
-			? { names: new Map(), colors: new Map(), sortOrders: new Map(), agencies: new Map() }
+			? { names: new Map(), longNames: new Map(), colors: new Map(), sortOrders: new Map(), agencies: new Map() }
 			: buildRoutes(routesCsv);
 		const areasCsv = take("areas.txt");
 		const fareAreas = areasCsv === undefined ? zoneAreas(zones) : buildFareAreas(areasCsv);
@@ -135,6 +136,7 @@ export async function loadGtfs(url: string): Promise<{ data: ParsedGtfs; signatu
 				routePatterns,
 				tripPatterns,
 				routeNames,
+				routeLongNames,
 				routeColors,
 				routeSortOrders,
 				routeAgencies,
@@ -263,26 +265,29 @@ function zoneAreas(zones: ReadonlySet<string>): Map<string, string> {
  */
 function buildRoutes(csv: string): {
 	names: Map<string, string>;
+	longNames: Map<string, string>;
 	colors: Map<string, RouteColors>;
 	sortOrders: Map<string, number>;
 	agencies: Map<string, string>;
 } {
 	const names = new Map<string, string>();
+	const longNames = new Map<string, string>();
 	const colors = new Map<string, RouteColors>();
 	const sortOrders = new Map<string, number>();
 	const agencies = new Map<string, string>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
-	if (!header) return { names, colors, sortOrders, agencies };
+	if (!header) return { names, longNames, colors, sortOrders, agencies };
 
 	const idCol = header.indexOf("route_id");
 	const agencyCol = header.indexOf("agency_id");
 	const nameCol = header.indexOf("route_short_name");
+	const longNameCol = header.indexOf("route_long_name");
 	const colorCol = header.indexOf("route_color");
 	const textCol = header.indexOf("route_text_color");
 	const orderCol = header.indexOf("route_sort_order");
 	const typeCol = header.indexOf("route_type");
-	if (idCol === -1) return { names, colors, sortOrders, agencies };
+	if (idCol === -1) return { names, longNames, colors, sortOrders, agencies };
 	const types = new Map<string, string>();
 
 	const hex = (value: string | undefined) => (value && /^[0-9a-f]{6}$/i.test(value.trim()) ? `#${value.trim()}` : null);
@@ -291,6 +296,8 @@ function buildRoutes(csv: string): {
 		if (!routeId) continue;
 		const name = nameCol === -1 ? "" : (row[nameCol]?.trim() ?? "");
 		if (name) names.set(routeId, name);
+		const longName = longNameCol === -1 ? "" : (row[longNameCol]?.trim() ?? "");
+		if (longName) longNames.set(routeId, longName);
 		const agencyId = agencyCol === -1 ? "" : (row[agencyCol] ?? "");
 		if (agencyId) agencies.set(routeId, agencyId);
 		const color = colorCol === -1 ? null : hex(row[colorCol]);
@@ -312,7 +319,7 @@ function buildRoutes(csv: string): {
 		});
 	}
 
-	return { names, colors, sortOrders, agencies };
+	return { names, longNames, colors, sortOrders, agencies };
 }
 
 /**

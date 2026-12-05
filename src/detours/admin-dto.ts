@@ -419,3 +419,113 @@ export type StopReferencesDto = {
 export type RouteLegDto = { path: [number, number][]; distance: number; fromOffset: number; toOffset: number };
 
 export type MessageDto = { code: number; message: string };
+
+// --- historique des voitures ---
+
+/**
+ * Ce qu'il est advenu d'une course : à réaliser, en cours, réalisée, supprimée par une modification, ou
+ * arrivée à son terminus sans rien qui dise qu'elle a roulé. Ce qu'on a vu rouler l'emporte sur toute
+ * suppression.
+ */
+export type CourseStatus = "planned" | "running" | "done" | "cancelled" | "unobserved";
+
+/**
+ * Un véhicule vu sur une course, par son numéro de parc : du premier au dernier relevé (secondes epoch),
+ * et les arrêts où il se trouvait alors — ceux où il a pris et laissé la course, quand un autre a relayé
+ * un véhicule tombé en rade. `rode` : il l'a portée une fois partie, et pas seulement attendue.
+ */
+export type CourseVehicleDto = {
+	vehicleId: string;
+	firstSeenAt: number;
+	lastSeenAt: number;
+	firstStop: string | null;
+	lastStop: string | null;
+	rode: boolean;
+};
+
+/**
+ * La voiture d'une course, lue dans son `trip_id` : le groupe de lignes de son habillage (« T7 », qui
+ * dessert T3 et T7) et son numéro (« 08 »).
+ */
+export type VoitureDto = { group: string; number: string };
+
+/** Une course de l'historique, telle que le GTFS la décrivait, et ce qu'il en est advenu. */
+export type TimelineCourseDto = {
+	/** L'identifiant de la course dans l'historique : il ne change pas d'un GTFS à l'autre. */
+	courseId: number;
+	/** Le `trip_id` du dernier GTFS qui l'a décrite, pour mémoire. */
+	tripId: string;
+	routeId: string;
+	directionId: number;
+	/** La voiture ; `null` pour une course inscrite sans elle — l'historique n'en inscrit pas. */
+	block: VoitureDto | null;
+	/** Les terminus, sous le dernier nom que le GTFS leur donnait — à défaut, leur code. */
+	origin: string;
+	destination: string;
+	/** Départ et arrivée théoriques, en secondes depuis le minuit de la journée de service. */
+	departure: number;
+	arrival: number;
+	status: CourseStatus;
+	/**
+	 * Le numéro de parc du véhicule qui la réalise en ce moment, l'a menée à son terme — le dernier,
+	 * quand il en a relayé un autre —, ou l'attend à son terminus ; `null` sans lui.
+	 */
+	vehicle: string | null;
+	/** Tous ceux qu'on y a vus, dans l'ordre où ils l'ont prise : plusieurs quand il y a eu relève. */
+	vehicles: CourseVehicleDto[];
+	/** La suppression qui l'a touchée, même démentie depuis ; `null` : aucune. */
+	cancellation: { cause: "modification" } | null;
+	/** Elle a annoncé un écart à l'horaire : elle roulait, même sans véhicule rattaché. */
+	realtimeSeen: boolean;
+};
+
+/**
+ * Un arrêt de la course, son heure théorique telle que le GTFS la donnait alors, et le passage réel d'un
+ * véhicule s'il a été daté.
+ */
+export type CoursePassageDto = {
+	stopSequence: number;
+	stopId: string;
+	/** Le nom de l'arrêt — à défaut, son code. */
+	stop: string;
+	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
+	scheduled: number | null;
+	/** Secondes epoch ; `null` : on n'a pas de relevé qui date le passage. */
+	passedAt: number | null;
+};
+
+/** Une course de l'historique dans le détail, telle que la montre sa fenêtre. */
+export type CourseDetailDto = {
+	/** La journée de service, « AAAA-MM-JJ », et son minuit en secondes epoch. */
+	date: string;
+	midnight: number;
+	now: number;
+	line: TimelineLineDto;
+	course: TimelineCourseDto;
+	/** Véhicule → les arrêts de la course et ses passages réels, par rang d'arrêt : la course entière, arrêts non datés compris. */
+	passages: Record<string, CoursePassageDto[]>;
+};
+
+/** Une ligne de l'historique, avec son nom long (`route_long_name`) ; `null` : le GTFS n'en donnait pas. */
+export type TimelineLineDto = LineDto & { longName: string | null };
+
+/** Une journée de service de l'historique, vue d'une ligne. */
+export type TimelineDto = {
+	/** La journée, « AAAA-MM-JJ ». */
+	date: string;
+	/** Son minuit, en secondes epoch ; `null` : l'historique ne la connaît pas. */
+	midnight: number | null;
+	/** L'instant de la réponse, en secondes epoch : il situe « maintenant » sur la journée. */
+	now: number;
+	/** Les journées de l'historique, « AAAA-MM-JJ », de la plus ancienne à la plus récente. */
+	dates: string[];
+	/**
+	 * Les lignes qui ont au moins une course ce jour-là, dans l'ordre du réseau. Seules y sont celles dont
+	 * les courses disent leur voiture : l'historique ne tient que celles-là.
+	 */
+	lines: TimelineLineDto[];
+	/** La ligne montrée — celle demandée, à défaut la première ; `null` sans aucune. */
+	routeId: string | null;
+	/** Ses courses, et celles de ses voitures sur d'autres lignes, par départ. */
+	courses: TimelineCourseDto[];
+};

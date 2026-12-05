@@ -132,6 +132,55 @@ export const LINE_CARTRIDGES_DIR = "assets/line-cartridges";
 export const DETOURS_DB_PATH = ".cache/detours.sqlite";
 
 /**
+ * Base de l'historique des voitures : chaque journée de service telle que le GTFS la prévoyait, et ce
+ * qu'il est advenu de chacune de ses courses (cf. `useServiceHistory`). Rien ne s'en efface. Rangée
+ * dans `.cache` comme celle des modifications, pour la même raison ; une base à part, parce qu'elle
+ * ne fait que grossir et que rien de ce qui se saisit n'en dépend.
+ */
+export const HISTORY_DB_PATH = ".cache/history.sqlite";
+/**
+ * Intervalle minimal entre deux réécritures du dernier relevé d'un véhicule sur une course : la base
+ * n'a pas à suivre chaque relevé des positions, la minute suffit à dater une course (cf.
+ * `useServiceHistory`). Le relevé qui suit le départ théorique s'écrit toujours, lui : c'est lui qui
+ * prouve qu'elle est partie.
+ */
+export const HISTORY_WRITE_INTERVAL = Temporal.Duration.from({ minutes: 1 }).total("seconds");
+/**
+ * Fraîcheur au-delà de laquelle un véhicule ne réalise plus la course « en ce moment » : trois relevés
+ * de SIRI Lite manqués (cf. {@link REFRESH_INTERVAL}).
+ */
+export const HISTORY_LIVE_WINDOW = Temporal.Duration.from({ seconds: 60 }).total("seconds");
+/**
+ * Âge au-delà duquel une position n'apprend plus rien à l'historique : SIRI Lite et Pysae gardent au
+ * feed, dix minutes durant, un véhicule qu'ils ne relèvent plus (cf. `useRealtimeStore`,
+ * `PYSAE_RETENTION`). Il n'est plus sur sa course pour autant.
+ */
+export const HISTORY_POSITION_MAX_AGE = Temporal.Duration.from({ minutes: 2 }).total("seconds");
+/**
+ * Écart à l'horaire théorique au-delà duquel un véhicule publié sur une course n'en dit plus rien :
+ * avant, il ne l'attend pas encore ; après, il n'y est resté que parce que la source le garde. Large,
+ * pour couvrir les gros retards.
+ */
+export const HISTORY_OBSERVATION_SLACK = Temporal.Duration.from({ hours: 1 }).total("seconds");
+/**
+ * Silence au-delà duquel le suivi d'un véhicule n'est plus continu : les arrêts qu'il a franchis entre
+ * deux relevés aussi espacés ne se datent pas — une source figée qui reprend les daterait tous de
+ * l'instant où elle le relâche (cf. `useServiceHistory`). Un peu plus de trois relevés de SIRI Lite.
+ */
+export const HISTORY_PASSAGE_GAP = Temporal.Duration.from({ seconds: 70 }).total("seconds");
+/**
+ * Nombre d'arrêts franchis d'un relevé à l'autre au-delà duquel on ne les date pas non plus : vingt
+ * secondes n'en laissent franchir que deux ou trois, davantage trahit un véhicule figé que la source a
+ * continué de réhorodater.
+ */
+export const HISTORY_PASSAGE_JUMP = 4;
+/**
+ * Écart à l'horaire théorique au-delà duquel un horaire annoncé est du temps réel, en secondes (cf.
+ * `deviatesFromSchedule`) : la marge couvre une source qui n'arrondit pas comme le GTFS.
+ */
+export const HISTORY_DEVIATION_TOLERANCE = 60;
+
+/**
  * Identifiants de l'interface d'administration. Sans eux, l'interface n'est PAS montée du tout : une
  * page ouverte vaudrait moins qu'une page absente, et un mot de passe par défaut encore moins.
  */
@@ -173,12 +222,6 @@ export const ROAD_SNAP_RADIUS = 0.15;
  * les deux points ne communiquent pas, et mieux vaut le dire tout de suite que faire attendre l'éditeur.
  */
 export const ROAD_ROUTING_MAX_EXPANSIONS = 200_000;
-
-/**
- * Écart maximal, en kilomètres, entre un tracé accroché aux rues et la courbe qui l'arrondit : les
- * giratoires d'OpenStreetMap sont des polygones, que l'on interpole sans en déplacer aucun nœud.
- */
-export const ROAD_SMOOTHING_TOLERANCE = 0.0001;
 
 /**
  * L'interface d'administration, telle que `pnpm --filter web build` la construit — relative au dossier
