@@ -1,40 +1,24 @@
-FROM node:26.15.1-alpine AS base
+FROM rust:1.100-alpine AS builder
 WORKDIR /app
 
-# ---
+RUN apk add --no-cache build-base cmake
 
-FROM base AS dependencies_base
+COPY Cargo.toml Cargo.lock ./
 
-RUN npm install -g pnpm
-
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-
-# ---
-
-FROM dependencies_base AS builder
-
-RUN pnpm install --frozen-lockfile
+# Build the dependencies alone, to cache them
+RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --locked
 
 COPY ./src/ ./src/
-COPY tsconfig.json ./
-RUN pnpm build
+RUN touch src/main.rs && cargo build --release --locked
 
 # ---
 
-FROM dependencies_base AS production_dependencies
+FROM alpine:3 AS runtime
+WORKDIR /app
 
-RUN pnpm install --frozen-lockfile --prod
+RUN apk add --no-cache ca-certificates
 
-# ---
-
-FROM base AS runtime
-ENV NODE_ENV=production
-
-RUN apk add --no-cache tini
-
-COPY --from=production_dependencies /app/node_modules ./node_modules
-COPY --from=builder /app/dist/ ./dist
-COPY package.json ./
+COPY --from=builder /app/target/release/gtfsrt-tcl ./
 
 EXPOSE 3000
-CMD ["/sbin/tini", "--", "node", "/app/dist/index.js"]
+ENTRYPOINT ["/app/gtfsrt-tcl"]
