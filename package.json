@@ -8,10 +8,7 @@
 	"type": "module",
 	"scripts": {
 		"dev": "tsx --env-file .env src/index.ts",
-		"dev:web": "pnpm --filter ./web dev",
-		"build": "tsc && pnpm --filter ./web build",
-		"build:graph": "tsx src/tools/build-road-graph.ts",
-		"fetch:cartridges": "tsx src/tools/fetch-line-cartridges.ts",
+		"build": "tsc",
 		"start": "node --env-file .env dist/index.js",
 		"check": "biome check",
 		"check:fix": "biome check --fix"
@@ -24,7 +21,6 @@
 	},
 	"dependencies": {
 		"@hono/node-server": "^2.1.13",
-		"entities": "^9.0.0",
 		"fflate": "^0.8.4",
 		"gtfs-realtime-bindings": "^3.0.0",
 		"hono": "^5.0.3",

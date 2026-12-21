@@ -4,16 +4,15 @@ const LINE_FEED = 0x0a;
 const CARRIAGE_RETURN = 0x0d;
 const QUOTE = 0x22;
 const COMMA = 0x2c;
-const DOT = 0x2e;
 const DIGIT_ZERO = 0x30;
 const COLON = 0x3a;
 
-/** Au-delà, une mantisse ou une puissance de dix n'est plus exacte en virgule flottante. */
+/** Au-delà, un entier n'est plus exact en virgule flottante. */
 const MAX_EXACT_DIGITS = 15;
 
 /**
  * Un fichier de l'archive, ou `undefined` s'il n'y figure pas. Les fichiers se décompressent un par
- * un : celui des horaires pèse à lui seul 180 Mo, et celui des tracés 35.
+ * un : celui des horaires pèse à lui seul 180 Mo.
  */
 export function readArchiveFile(archive: Uint8Array, name: string): Uint8Array | undefined {
 	return unzipSync(archive, { filter: (file) => file.name === name })[name];
@@ -136,14 +135,8 @@ export class CsvScanner {
 
 	/** La colonne lue comme `Number.parseInt`. */
 	integer(column: number): number {
-		const value = this.#digits(column, false);
+		const value = this.#digits(column);
 		return value ?? Number.parseInt(this.text(column), 10);
-	}
-
-	/** La colonne lue comme `Number.parseFloat`. */
-	decimal(column: number): number {
-		const value = this.#digits(column, true);
-		return value ?? Number.parseFloat(this.text(column));
 	}
 
 	/** La colonne lue comme {@link parseServiceTime}. */
@@ -164,28 +157,20 @@ export class CsvScanner {
 		return parseServiceTime(this.text(column));
 	}
 
-	/** Un nombre positif écrit en chiffres seuls ; `undefined` pour toute autre écriture, à lire comme un texte. */
-	#digits(column: number, allowFraction: boolean): number | undefined {
+	/** Un entier positif écrit en chiffres seuls ; `undefined` pour toute autre écriture, à lire comme un texte. */
+	#digits(column: number): number | undefined {
 		if (this.#quoted !== undefined || column < 0 || column >= this.#columns) return undefined;
 		const start = this.#starts[column] as number;
 		const end = this.#ends[column] as number;
 		if (start === end || end - start > MAX_EXACT_DIGITS) return undefined;
 
-		let mantissa = 0;
-		let scale = 0;
+		let value = 0;
 		for (let index = start; index < end; index += 1) {
-			const byte = this.#bytes[index] as number;
-			if (byte === DOT && allowFraction && scale === 0 && index > start) {
-				scale = 1;
-				continue;
-			}
-			const digit = byte - DIGIT_ZERO;
+			const digit = (this.#bytes[index] as number) - DIGIT_ZERO;
 			if (digit < 0 || digit > 9) return undefined;
-			mantissa = mantissa * 10 + digit;
-			scale *= 10;
+			value = value * 10 + digit;
 		}
-		// Mantisse et puissance de dix sont exactes : leur quotient est l'arrondi que rend `parseFloat`.
-		return scale > 1 ? mantissa / scale : mantissa;
+		return value;
 	}
 
 	#sameBytes(startA: number, endA: number, startB: number, endB: number): boolean {
@@ -295,10 +280,6 @@ export type StopTimes = {
 	stopSequences: Int32Array;
 	/** Arrivées, à lire par {@link timeOf}. */
 	arrivals: Int32Array;
-	/** `shape_dist_traveled`, dans l'unité du producteur ; `NaN` quand il manque. */
-	distances: Float64Array;
-	/** Course → départ de son premier arrêt qui en ait un, à lire par {@link timeOf}. */
-	tripDepartures: Int32Array;
 	/** Course → arrivée à son dernier arrêt qui en ait une, à lire par {@link timeOf}. */
 	tripArrivals: Int32Array;
 };
@@ -309,8 +290,6 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 	const tripCol = rows.header.indexOf("trip_id");
 	const stopCol = rows.header.indexOf("stop_id");
 	const seqCol = rows.header.indexOf("stop_sequence");
-	const distCol = rows.header.indexOf("shape_dist_traveled");
-	const departureCol = rows.header.indexOf("departure_time");
 	const arrivalCol = rows.header.indexOf("arrival_time");
 	const readable = tripCol !== -1 && stopCol !== -1 && seqCol !== -1;
 
@@ -319,16 +298,14 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 	const stops = new Uint32Array(capacity);
 	const stopSequences = new Int32Array(capacity);
 	const arrivals = new Int32Array(capacity);
-	const distances = new Float64Array(capacity);
 	let count = 0;
 
 	const tripIds: string[] = [];
 	const tripRanks = new Map<string, number>();
 	const stopIds: string[] = [];
 	const stopRanks = new Map<string, number>();
-	// Rangs des arrêts qui ont fourni le départ et l'arrivée retenus pour chaque course : le fichier
-	// n'est pas tenu d'être ordonné, et seuls le premier et le dernier arrêt bornent la course.
-	const departures: { sequence: number; time: number }[] = [];
+	// Rang de l'arrêt qui a fourni l'arrivée retenue pour chaque course : le fichier n'est pas tenu
+	// d'être ordonné, et seul le dernier arrêt compte.
 	const terminals: { sequence: number; time: number }[] = [];
 
 	while (readable && rows.next()) {
@@ -343,7 +320,6 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 		if (trip === undefined) {
 			trip = tripIds.push(tripId) - 1;
 			tripRanks.set(tripId, trip);
-			departures.push({ sequence: Number.POSITIVE_INFINITY, time: Number.NaN });
 			terminals.push({ sequence: Number.NEGATIVE_INFINITY, time: Number.NaN });
 		}
 		let stop = stopRanks.get(stopId);
@@ -352,12 +328,6 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 			stopRanks.set(stopId, stop);
 		}
 
-		const departure = departureCol === -1 ? Number.NaN : rows.time(departureCol);
-		const first = departures[trip] as { sequence: number; time: number };
-		if (Number.isFinite(departure) && stopSequence < first.sequence) {
-			first.sequence = stopSequence;
-			first.time = departure;
-		}
 		const arrival = arrivalCol === -1 ? Number.NaN : rows.time(arrivalCol);
 		const last = terminals[trip] as { sequence: number; time: number };
 		if (Number.isFinite(arrival) && stopSequence > last.sequence) {
@@ -369,7 +339,6 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 		stops[count] = stop;
 		stopSequences[count] = stopSequence;
 		arrivals[count] = packTime(arrival);
-		distances[count] = distCol === -1 ? Number.NaN : rows.decimal(distCol);
 		count += 1;
 	}
 
@@ -381,28 +350,22 @@ export function readStopTimes(bytes: Uint8Array, accepts: (tripId: string) => bo
 		stops: inOrder(stops, order, new Uint32Array(count)),
 		stopSequences: inOrder(stopSequences, order, new Int32Array(count)),
 		arrivals: inOrder(arrivals, order, new Int32Array(count)),
-		distances: inOrder(distances, order, new Float64Array(count)),
-		tripDepartures: Int32Array.from(departures, ({ time }) => packTime(time)),
 		tripArrivals: Int32Array.from(terminals, ({ time }) => packTime(time)),
 	};
 }
 
 /** Recopie dans `sorted` les lignes d'une colonne, dans cet ordre. */
-export function inOrder<T extends Uint32Array | Int32Array | Float64Array>(
-	column: T,
-	order: Uint32Array,
-	sorted: T,
-): T {
+function inOrder<T extends Uint32Array | Int32Array>(column: T, order: Uint32Array, sorted: T): T {
 	for (let index = 0; index < order.length; index += 1) sorted[index] = column[order[index] as number] as number;
 	return sorted;
 }
 
 /**
- * Regroupe les lignes d'un fichier — les arrêts d'une course, les points d'un tracé — et range chaque
- * groupe par numéro d'ordre, à numéro égal dans l'ordre du fichier. `order` donne le rang des lignes,
- * celles du groupe `i` allant de `starts[i]` à `starts[i + 1]`.
+ * Regroupe les lignes par course et range chaque groupe par numéro d'ordre, à numéro égal dans l'ordre
+ * du fichier. `order` donne le rang des lignes, celles du groupe `i` allant de `starts[i]` à
+ * `starts[i + 1]`.
  */
-export function groupRows(
+function groupRows(
 	groups: Uint32Array,
 	sequences: Int32Array,
 	groupCount: number,

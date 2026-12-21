@@ -1,6 +1,6 @@
 import type GtfsRealtime from "gtfs-realtime-bindings";
 
-/** Un feed prêt à servir : encodé une fois pour toutes, et daté de sa dernière modification. */
+/** Un feed prêt à servir : encodé une fois pour toutes, et daté de son assemblage. */
 export interface FeedData {
 	pb: Uint8Array;
 	json: unknown;
@@ -13,7 +13,7 @@ export interface RealtimeSnapshot {
 	vehiclePositions: Map<string, GtfsRealtime.transit_realtime.IVehiclePosition>;
 }
 
-/** Les feeds servis, réassemblés à chaque relevé et après chaque saisie. */
+/** Les feeds servis, réassemblés à chaque relevé. */
 export interface PublishedFeeds {
 	global: FeedData;
 	tripUpdates: FeedData;

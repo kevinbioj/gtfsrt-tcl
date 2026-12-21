@@ -112,7 +112,7 @@ export type SituationExchangeResponse = {
 /**
  * Une situation du Situation Exchange de TCL. Chaque info trafic y figure en deux exemplaires, que
  * seul le texte distingue : `…_1` porte la description complète, `…_2` un titre court (cf.
- * `siriSituationExchange`).
+ * `toAlertEntities`).
  */
 export type PtSituationElement = {
 	SituationNumber: { value: string };

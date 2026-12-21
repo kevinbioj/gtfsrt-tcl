@@ -17,7 +17,7 @@ import { parseSiriRef } from "./utils/parse-siri.js";
 
 const store = useRealtimeStore();
 
-// Le thread principal assemble les feeds : il y ajoute les modifications et les infos trafic.
+// Le thread principal assemble les feeds : il y ajoute le temps réel de Pysae.
 store.flush = () => {
 	const message: RealtimeSnapshot = {
 		tripUpdates: store.tripUpdates,

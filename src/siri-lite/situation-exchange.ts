@@ -1,9 +1,9 @@
-import { SIRI_LITE_API_URL, siriLiteAuthorization } from "../config.js";
+import { SIRI_LITE_API_KEY, SIRI_LITE_API_URL } from "../config.js";
 import type { Siri, SituationExchangeResponse } from "./responses.js";
 
 export async function fetchSituationExchange() {
 	const response = await fetch(`${SIRI_LITE_API_URL}/situation-exchange.json`, {
-		headers: { Authorization: siriLiteAuthorization() },
+		headers: { Authorization: `Basic ${SIRI_LITE_API_KEY}` },
 		signal: AbortSignal.timeout(30_000),
 	});
 

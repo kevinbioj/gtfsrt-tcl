@@ -7,7 +7,7 @@ import {
 	PYSAE_RETENTION,
 	type PysaeFeedConfig,
 } from "../config.js";
-import { type ServiceDay, serviceDay } from "../gtfs-rt/scheduled-trips.js";
+import { type ServiceDay, serviceDay } from "../gtfs-rt/service-day.js";
 import type { StaticGtfs } from "../gtfs-rt/use-static-gtfs.js";
 import type { RealtimeSnapshot } from "../types.js";
 import { tripEntityId, vehicleEntityId } from "../utils/entity-ids.js";

@@ -1,6 +1,3 @@
-packages:
-  - web
-
 allowBuilds:
   esbuild: false
   protobufjs: true

@@ -1,53 +1,18 @@
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import type { Coordinates, Polyline } from "../utils/geometry.js";
-import { type PackedTables, TripSchedules, type UnpackedGtfs, unpackTables } from "./packed-tables.js";
-
-export type RouteDirection = { directionId: number; headsigns: string[] };
-
-/** Un arrêt dans l'itinéraire d'une ligne : son quai (stopId) et son nom normalisé. */
-export type OrderedStop = { stopId: string; name: string };
+import type { Coordinates } from "../utils/geometry.js";
+import { type PackedTables, type UnpackedGtfs, unpackTables } from "./packed-tables.js";
 
 /**
- * Un tracé emprunté : les courses d'une ligne et d'un sens qui desservent exactement la même suite
- * de quais. C'est ce qui départage deux services d'un même sens qui ne passent pas au même endroit.
- *
- * Il s'identifie par sa suite de quais, et non par son `shape_id` : la shape est une empreinte de
- * géométrie qu'une régénération du GTFS peut renouveler sans qu'aucun arrêt ne bouge.
+ * Un arrêt dans l'horaire théorique d'une course : sa position (`stop_sequence`), son quai et son heure
+ * d'arrivée, en secondes depuis le minuit de la journée de service — au-delà de 86 400 pour une course
+ * qui déborde sur le lendemain, `NaN` lorsque `stop_times.txt` ne la donne pas.
  */
-export type RoutePattern = {
-	/** Empreinte de la suite de quais (cf. `patternIdOf`). */
-	patternId: string;
-	/** La shape de ses courses — celle de la première rencontrée, s'il devait y en avoir plusieurs. */
-	shapeId: string;
-	stops: OrderedStop[];
-	/** Nombre de courses du GTFS qui l'empruntent, tous services confondus. */
-	tripCount: number;
-};
+export type TripStop = { stopSequence: number; stopId: string; arrival: number };
 
-/**
- * Un arrêt dans l'horaire théorique d'un trip : sa position (stop_sequence), son quai, son abscisse
- * curviligne sur la shape de la course, en kilomètres, et son heure d'arrivée.
- *
- * L'abscisse vaut `NaN` lorsqu'on n'a pas su la déterminer — le GTFS ne la déclare pas et l'arrêt n'a
- * pas de coordonnées. L'arrivée vaut `NaN` lorsque `stop_times.txt` ne la donne pas ; elle se compte
- * en secondes depuis le minuit de la journée de service, comme {@link StaticGtfs.tripDepartures}, et
- * dépasse donc 86 400 pour une course qui déborde sur le lendemain.
- */
-export type TripStop = { stopSequence: number; stopId: string; distance: number; arrival: number };
-
-/**
- * Ce que le GTFS statique dit d'une course : sa ligne, son sens, sa destination affichée, son tracé,
- * et le service qui décide des jours où elle circule.
- */
-export type TripMeta = {
-	routeId: string;
-	directionId: number;
-	headsign: string;
-	shapeId: string;
-	serviceId: string;
-};
+/** Ce que le GTFS dit d'une course : sa ligne, son sens, et le service qui décide des jours où elle circule. */
+export type TripMeta = { routeId: string; directionId: number; serviceId: string };
 
 /**
  * Le calendrier hebdomadaire d'un service : les jours qu'il dessert et l'enveloppe de dates où cela
@@ -73,56 +38,21 @@ export const SERVICE_REMOVED = 2;
  */
 export interface Lookup<K, V> {
 	get(key: K): V | undefined;
-	has(key: K): boolean;
 	readonly size: number;
 	[Symbol.iterator](): Iterator<[K, V]>;
 }
 
-/** L'enveloppe des quais du GTFS, en degrés. */
-export type StopBounds = { minLatitude: number; maxLatitude: number; minLongitude: number; maxLongitude: number };
-
+/** Ce qu'il faut du GTFS de TCL pour y retrouver les courses de Pysae et les lignes des infos trafic. */
 export type StaticGtfs = {
-	/** routeId → directions desservies avec leurs terminus (headsigns). */
-	routeDirections: Map<string, RouteDirection[]>;
-	/**
-	 * routeId → directionId → itinéraires ordonnés des arrêts, services partiels exclus. Plusieurs par
-	 * sens : une ligne à branches ne se résume pas à un seul parcours.
-	 */
-	routeStopSequences: Map<string, Map<number, OrderedStop[][]>>;
-	/**
-	 * routeId → directionId → tracés empruntés, du plus long au plus court. Contrairement à
-	 * {@link routeStopSequences}, les services partiels y restent : ce sont des courses à part entière,
-	 * qu'une déviation peut viser ou non.
-	 */
-	routePatterns: Map<string, Map<number, RoutePattern[]>>;
-	/** tripId → identifiant du tracé qu'il emprunte (cf. {@link RoutePattern}). */
-	tripPatterns: Lookup<string, string>;
 	/** routeId → nom commercial de la ligne (`route_short_name`) : « C1 », « T3 ». */
 	routeNames: Map<string, string>;
-	/**
-	 * routeId → nom long de la ligne (`route_long_name`) : « Gare Part-Dieu V.Merle - Cuire ». Une ligne
-	 * qui n'en déclare pas n'y figure pas.
-	 */
-	routeLongNames: Map<string, string>;
-	/**
-	 * routeId → couleurs de la ligne (`route_color`, `route_text_color`), en « #RRGGBB ». Une ligne qui
-	 * n'en déclare pas n'y figure pas.
-	 */
-	routeColors: Map<string, RouteColors>;
-	/** routeId → rang de la ligne (`route_sort_order`). Une ligne qui n'en déclare pas n'y figure pas. */
-	routeSortOrders: Map<string, number>;
 	/** routeId → agence qui l'exploite (`routes.agency_id`). */
 	routeAgencies: Map<string, string>;
-	/** agencyId → nom de l'agence (`agency.txt`). */
-	agencies: Map<string, string>;
-	/** tripId → horaire théorique ordonné (pour réinsérer un arrêt supprimé absent du temps réel). */
-	tripStopSequences: TripSchedules;
-	/**
-	 * tripId → départ théorique du premier arrêt, en secondes depuis minuit de la journée de service
-	 * — donc au-delà de 86 400 pour une course qui déborde sur le lendemain, comme le GTFS l'écrit.
-	 */
-	tripDepartures: Lookup<string, number>;
-	/** tripId → arrivée théorique au dernier arrêt, dans la même unité que {@link tripDepartures}. */
+	/** tripId → ligne, sens et service. */
+	trips: Lookup<string, TripMeta>;
+	/** tripId → horaire théorique, arrêts dans l'ordre. */
+	tripStopSequences: Lookup<string, TripStop[]>;
+	/** tripId → arrivée théorique au dernier arrêt, dans la même unité que {@link TripStop.arrival}. */
 	tripArrivals: Lookup<string, number>;
 	/** serviceId → jours desservis et enveloppe de validité (`calendar.txt`). */
 	calendars: Map<string, ServiceCalendar>;
@@ -131,83 +61,34 @@ export type StaticGtfs = {
 	 * `calendar_dates.txt`.
 	 */
 	calendarExceptions: Map<string, Map<string, number>>;
-	/** serviceId → courses de ce service : l'index inverse de `trips.txt`. */
-	serviceTrips: Map<string, string[]>;
-	/** tripId → clé de la course qu'il assure, celle que toutes ses versions partagent (cf. {@link courseVersions}). */
-	tripCourseKeys: Lookup<string, string>;
-	/**
-	 * Clé de course → les identifiants qui la décrivent, un par service : mêmes ligne, sens, quai de
-	 * départ et horaire, mais un `trip_id` différent par service qui l'assure.
-	 */
-	courseVersions: Lookup<string, string[]>;
-	/** stopId → libellé de l'arrêt, tel que le GTFS l'écrit. Les stations n'y figurent pas. */
+	/** stopId → libellé du quai, tel que le GTFS l'écrit. Les stations n'y figurent pas. */
 	stopNames: Map<string, string>;
 	/** stopId → coordonnées du quai. */
 	stopCoordinates: Map<string, Coordinates>;
-	/** L'enveloppe des quais, ou `null` pour un GTFS qui n'en situe aucun. */
-	stopBounds: StopBounds | null;
-	/** tripId → ligne, sens et destination théoriques. */
-	trips: Lookup<string, TripMeta>;
-	/** shapeId → tracé de la course, chaque point portant son abscisse curviligne en kilomètres. */
-	shapes: Map<string, Polyline>;
-	/**
-	 * areaId → libellé des zones tarifaires : celles d'`areas.txt` (Fares v2) s'il y en a, sinon les
-	 * `zone_id` que portent les quais. C'est ce parmi quoi l'on choisit la zone d'un arrêt provisoire.
-	 */
-	fareAreas: Map<string, string>;
-	/**
-	 * Les stations (`location_type` = 1) : leur libellé et, si le GTFS les donne, leurs coordonnées.
-	 * Ce ne sont pas des quais — rien ne s'y dessert —, mais ce à quoi un arrêt provisoire peut se
-	 * rattacher comme `parent_station`.
-	 */
-	stations: Map<string, Station>;
 };
 
-/** Les couleurs d'une ligne, en « #RRGGBB ». */
-export type RouteColors = { color: string; textColor: string };
-
-/** Une station du GTFS : un pôle qui regroupe des quais. */
-export type Station = { name: string; coordinates: Coordinates | null };
-
 /**
- * Ce que le processus de chargement transmet tel quel : le GTFS sans ce qui se rapporte à chaque course
- * ni ses tracés, qui voyagent à part, en colonnes (cf. {@link PackedTables}).
+ * Ce que le processus de chargement transmet tel quel : le GTFS sans ce qui se rapporte à chaque
+ * course, qui voyage à part, en colonnes (cf. {@link PackedTables}).
  */
 export type LoadedGtfs = Omit<StaticGtfs, keyof UnpackedGtfs>;
 
 /** Le message du processus de chargement : le GTFS et sa signature, ou rien en cas d'échec. */
 export type LoaderMessage =
-	| { ok: true; data: LoadedGtfs; packed: PackedTables; signature: string | null }
-	| { ok: false; signature: null };
+	{ ok: true; data: LoadedGtfs; packed: PackedTables; signature: string | null } | { ok: false; signature: null };
 
 /** Un GTFS vide : celui que l'on sert faute d'avoir jamais pu en charger un. */
-export function emptyGtfs(): StaticGtfs {
+function emptyGtfs(): StaticGtfs {
 	return {
-		routeDirections: new Map(),
-		routeStopSequences: new Map(),
-		routePatterns: new Map(),
-		tripPatterns: new Map(),
 		routeNames: new Map(),
-		routeLongNames: new Map(),
-		routeColors: new Map(),
-		routeSortOrders: new Map(),
 		routeAgencies: new Map(),
-		agencies: new Map(),
-		tripStopSequences: new TripSchedules(),
-		tripDepartures: new Map(),
+		trips: new Map(),
+		tripStopSequences: new Map(),
 		tripArrivals: new Map(),
 		calendars: new Map(),
 		calendarExceptions: new Map(),
-		serviceTrips: new Map(),
-		tripCourseKeys: new Map(),
-		courseVersions: new Map(),
 		stopNames: new Map(),
 		stopCoordinates: new Map(),
-		stopBounds: null,
-		trips: new Map(),
-		shapes: new Map(),
-		fareAreas: new Map(),
-		stations: new Map(),
 	};
 }
 
@@ -215,25 +96,21 @@ let currentInterval: NodeJS.Timeout | undefined;
 
 /**
  * Le GTFS statique, tenu à jour : rechargé dès que sa version publiée change, sans quoi les
- * identifiants de course et d'arrêt finissent par ne plus correspondre au temps réel.
+ * courses de Pysae finissent par ne plus s'y retrouver.
  *
  * Il se charge dans un processus à part (cf. `loadGtfs`) : le GTFS de TCL est lourd — près de trois
- * millions d'horaires —, et le lire ici gèlerait les feeds et l'interface plusieurs secondes, puis
+ * millions d'horaires —, et le lire ici gèlerait les feeds plusieurs secondes, puis
  * garderait des centaines de mégaoctets d'objets. Le processus rend ses grosses tables en colonnes, et
  * se termine en emportant ce que leur lecture lui a coûté.
  *
- * Un chargement en échec garde le GTFS précédent. Faute du tout premier, c'est un GTFS vide : le temps
- * réel se publie alors tel que SIRI Lite le donne, sans rien de ce qui se saisit, jusqu'à ce que la
- * vérification suivante en charge un.
+ * Un chargement en échec garde le GTFS précédent. Faute du tout premier, c'est un GTFS vide : seul le
+ * temps réel de SIRI Lite se publie alors, jusqu'à ce que la vérification suivante en charge un.
  */
-export async function useStaticGtfs(url: string, checkInterval: number, onReload?: () => void) {
+export async function useStaticGtfs(url: string, checkInterval: number) {
 	const loaded = await loadGtfs(url);
 	if (loaded === undefined) console.error("✘ Static GTFS unavailable — starting without it, retrying later.");
 
-	const resource = {
-		data: loaded?.data ?? emptyGtfs(),
-		importedAt: Temporal.Now.instant(),
-	};
+	const resource = { data: loaded?.data ?? emptyGtfs() };
 	// Signature de la version chargée (ETag/Last-Modified) : sert à détecter un changement sans
 	// retélécharger l'archive à chaque vérification. `null` : rien de chargé, la prochaine vérification
 	// retente.
@@ -255,10 +132,8 @@ export async function useStaticGtfs(url: string, checkInterval: number, onReload
 			const next = await loadGtfs(url);
 			if (next === undefined || next.data.trips.size === 0) return; // chargement échoué → on garde l'ancien
 			resource.data = next.data;
-			resource.importedAt = Temporal.Now.instant();
 			signature = next.signature;
 			console.log("✓ Static GTFS updated (new version published).");
-			onReload?.();
 		} finally {
 			reloading = false;
 		}
@@ -324,7 +199,7 @@ export function signatureOf(response: { headers: Headers }): string | null {
 }
 
 /** Requête HEAD légère : renvoie la signature de la version publiée, ou `null` si indisponible. */
-export async function fetchSignature(url: string): Promise<string | null> {
+async function fetchSignature(url: string): Promise<string | null> {
 	try {
 		const response = await fetch(url, { method: "HEAD" });
 		if (!response.ok) return null;
@@ -332,12 +207,4 @@ export async function fetchSignature(url: string): Promise<string | null> {
 	} catch {
 		return null;
 	}
-}
-
-/**
- * La clé d'une course : sa ligne, son sens, le quai de son premier arrêt et son départ en secondes
- * depuis le minuit de la journée de service (cf. {@link StaticGtfs.courseVersions}).
- */
-export function courseKey(routeId: string, directionId: number, stopId: string, departure: number): string {
-	return `${routeId}|${directionId}|${stopId}|${departure}`;
 }
