@@ -1,5 +1,5 @@
 import { DETOUR_REJOIN_OFFSET } from "../config.js";
-import { type Coordinates, projectOnShape, type ShapePoint } from "../utils/geometry.js";
+import { type Coordinates, type Polyline, projectOnShape } from "../utils/geometry.js";
 import type { DetourTerminus } from "./store.js";
 
 /** Un tracé à coudre, et le bout de la course qu'il remplace s'il en déclare un. */
@@ -46,7 +46,7 @@ export type SpliceOutcome =
  * C'est le trajet COMPLET qu'il faut publier, terminus à terminus, et non les seuls tronçons déviés :
  * `SelectedTrips.shape_id` désigne le chemin que suit le véhicule sur toute la course, et un
  * consommateur qui n'y trouverait que les détours perdrait le tracé de tout le reste. Le découpage ne
- * coûte rien — `ShapePoint.distance` porte déjà l'abscisse curviligne de chaque point.
+ * coûte rien — `Polyline.distances` porte déjà l'abscisse curviligne de chaque point.
  *
  * Plusieurs tracés parce qu'une course peut être déviée en plusieurs endroits disjoints : deux
  * chantiers sur le même axe. Ils sont cousus dans l'ordre où la course les rencontre — celui de leur
@@ -76,7 +76,7 @@ export type SpliceOutcome =
  * Rien n'est refusé pour cause de raccord douteux. Les écarts aux points de divergence sont rapportés
  * ({@link SpliceOutcome.startOffsets}) pour que l'appelant les signale, pas pour qu'il renonce.
  */
-export function spliceShape(original: ShapePoint[], drawn: readonly DrawnPath[]): SpliceOutcome {
+export function spliceShape(original: Polyline, drawn: readonly DrawnPath[]): SpliceOutcome {
 	if (original.length < 2) return { ok: false, degenerate: true };
 
 	/** Chaque tracé rapporté à l'itinéraire : où il le quitte, où il le rejoint. */
@@ -123,9 +123,13 @@ export function spliceShape(original: ShapePoint[], drawn: readonly DrawnPath[])
 
 	const points: Coordinates[] = [];
 	const origins: (number | null)[] = [];
-	const keep = (point: ShapePoint, index: number) => {
-		points.push({ latitude: point.latitude, longitude: point.longitude });
-		origins.push(index);
+	/** Reprend de l'itinéraire les points dont l'abscisse convient. */
+	const keep = (accepts: (distance: number) => boolean) => {
+		for (let index = 0; index < original.length; index += 1) {
+			if (!accepts(original.distances[index] as number)) continue;
+			points.push(original.pointAt(index));
+			origins.push(index);
+		}
 	};
 	const startOffsets: number[] = [];
 	let cursor = Number.NEGATIVE_INFINITY;
@@ -142,9 +146,7 @@ export function spliceShape(original: ShapePoint[], drawn: readonly DrawnPath[])
 			continue;
 		}
 
-		for (const [index, point] of original.entries()) {
-			if (point.distance >= cursor && point.distance < path.from) keep(point, index);
-		}
+		keep((distance) => distance >= cursor && distance < path.from);
 		for (const point of path.points) {
 			points.push({ latitude: point.latitude, longitude: point.longitude });
 			origins.push(null);
@@ -155,11 +157,7 @@ export function spliceShape(original: ShapePoint[], drawn: readonly DrawnPath[])
 		else open = false;
 	}
 
-	if (open) {
-		for (const [index, point] of original.entries()) {
-			if (point.distance > cursor) keep(point, index);
-		}
-	}
+	if (open) keep((distance) => distance > cursor);
 
 	return { ok: true, points, origins, startOffsets, rejoined: open, unreachable };
 }

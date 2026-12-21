@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import GtfsRealtime from "gtfs-realtime-bindings";
 
 import type { AlertSource } from "../alerts/source.js";
+import { memoize } from "../utils/memoize.js";
 import { firstImage, htmlToText } from "../utils/sanitize-html.js";
 import type { OrderedStop, StaticGtfs, TripStop } from "./use-static-gtfs.js";
 
@@ -55,13 +56,18 @@ export type CancelWindow = CancelEntry & { from: number | null; to: number | nul
 
 /**
  * Les courses à annuler : désignées une à une par leur clé de course (cf. `courseKey`), ou par tranche
- * horaire de leur départ, par ligne et sens (« routeId|directionId »).
+ * horaire de leur départ, par ligne et sens (« routeId|directionId »). `routes` porte toutes les lignes
+ * concernées : de quoi écarter d'emblée les courses des autres.
  */
-export type CancelIndex = { courses: Map<string, CancelEntry[]>; windows: Map<string, CancelWindow[]> };
+export type CancelIndex = {
+	routes: Set<string>;
+	courses: Map<string, CancelEntry[]>;
+	windows: Map<string, CancelWindow[]>;
+};
 
 /** Un index qui n'annule rien. */
 export function emptyCancelIndex(): CancelIndex {
-	return { courses: new Map(), windows: new Map() };
+	return { routes: new Set(), courses: new Map(), windows: new Map() };
 }
 
 /**
@@ -72,22 +78,22 @@ export function emptyCancelIndex(): CancelIndex {
  * quand bien même le feed de ce soir porte déjà les courses de demain.
  */
 export function isCancelled(index: CancelIndex, gtfs: StaticGtfs, tripId: string, midnight: number): boolean {
-	if (index.courses.size === 0 && index.windows.size === 0) return false;
+	if (index.routes.size === 0) return false;
 
+	const trip = gtfs.trips.get(tripId);
+	if (trip === undefined || !index.routes.has(trip.routeId)) return false;
 	const departure = gtfs.tripDepartures.get(tripId);
 	if (departure === undefined) return false;
 
 	const pattern = gtfs.tripPatterns.get(tripId);
-	const departsAt = Temporal.Instant.fromEpochMilliseconds((midnight + departure) * 1000);
+	const departsAt = (midnight + departure) * 1000;
 	const applies = (entry: CancelEntry) =>
 		(entry.patternIds === null || (pattern !== undefined && entry.patternIds.has(pattern))) &&
-		isActive(entry.periods, departsAt);
+		isActiveAt(entry.periods, departsAt);
 
 	const key = gtfs.tripCourseKeys.get(tripId);
 	if (key !== undefined && index.courses.get(key)?.some(applies)) return true;
 
-	const trip = gtfs.trips.get(tripId);
-	if (trip === undefined) return false;
 	const windows = index.windows.get(`${trip.routeId}|${trip.directionId}`);
 	if (windows === undefined) return false;
 
@@ -240,20 +246,19 @@ export function useServiceAlerts(
  * l'atteint qu'à 16:20 ne la prend pas.
  *
  * `passages` se comptent en secondes depuis `midnight`, comme `TripStop.arrival` ; ceux que l'horaire
- * ne donne pas (`NaN`) sont ignorés, et faute d'aucun, c'est `fallback` qui se jauge.
+ * ne donne pas (`NaN`) sont ignorés, et faute d'aucun, c'est `fallback` — en millisecondes epoch —
+ * qui se jauge.
  */
 export function passesDuring(
 	periods: AlertPeriod[],
 	midnight: number,
 	passages: readonly number[],
-	fallback: Temporal.Instant,
+	fallback: number,
 ): boolean {
 	if (periods.length === 0) return true;
 	const known = passages.filter(Number.isFinite);
-	if (known.length === 0) return isActive(periods, fallback);
-	return known.some((seconds) =>
-		isActive(periods, Temporal.Instant.fromEpochMilliseconds((midnight + seconds) * 1000)),
-	);
+	if (known.length === 0) return isActiveAt(periods, fallback);
+	return known.some((seconds) => isActiveAt(periods, (midnight + seconds) * 1000));
 }
 
 /**
@@ -292,7 +297,7 @@ export function skippedStopIds(
 			const first = run[0];
 			const last = run.at(-1);
 			if (first !== undefined && last !== undefined) {
-				if (passesDuring(bucket.periods, midnight, [first.arrival, last.arrival], departsAt))
+				if (passesDuring(bucket.periods, midnight, [first.arrival, last.arrival], departsAt.epochMilliseconds))
 					for (const stop of run) stopIds.add(stop.stopId);
 			}
 			run = [];
@@ -437,6 +442,11 @@ export function declareCancelled(tripUpdate: GtfsRealtime.transit_realtime.ITrip
  * elle est active dès que l'une d'elles l'est. Aucune période = aucune borne connue, donc toujours active.
  */
 export function isActive(periods: readonly AlertPeriod[], now: Temporal.Instant): boolean {
+	return isActiveAt(periods, now.epochMilliseconds);
+}
+
+/** {@link isActive} pour un instant donné en millisecondes epoch : c'est lui qui juge les courses par milliers. */
+export function isActiveAt(periods: readonly AlertPeriod[], now: number): boolean {
 	return periods.length === 0 || periods.some((period) => isPeriodActive(period, now));
 }
 
@@ -690,15 +700,15 @@ function secondsOf(instant: Temporal.Instant): number {
  * `start`/`end` ; sinon, la période va de `start` à `end`, avec des bornes à la journée ou à la minute
  * selon ce que le texte de l'alerte précisait (cf. {@link AlertPeriod}).
  */
-function isPeriodActive(period: AlertPeriod, now: Temporal.Instant): boolean {
+function isPeriodActive(period: AlertPeriod, now: number): boolean {
 	if (period.dailyWindow) return isDailyWindowActive(period, period.dailyWindow, now);
 
 	const start = period.start ? periodStart(period.start) : null;
 	const endExclusive = period.end ? periodEnd(period.end) : null;
 
 	return (
-		(start === null || Temporal.Instant.compare(now, start) >= 0) &&
-		(endExclusive === null || Temporal.Instant.compare(now, endExclusive) < 0)
+		(start === null || now >= start.epochMilliseconds) &&
+		(endExclusive === null || now < endExclusive.epochMilliseconds)
 	);
 }
 
@@ -706,8 +716,8 @@ function isPeriodActive(period: AlertPeriod, now: Temporal.Instant): boolean {
  * Active si `now` tombe dans la tranche horaire d'un jour couvert par l'enveloppe. On teste aussi la
  * tranche ouverte la VEILLE : une tranche de nuit (« 20h > 5h ») déborde sur le lendemain matin.
  */
-function isDailyWindowActive(period: AlertPeriod, window: DailyWindow, now: Temporal.Instant): boolean {
-	const zoned = now.toZonedDateTimeISO(TIME_ZONE);
+function isDailyWindowActive(period: AlertPeriod, window: DailyWindow, now: number): boolean {
+	const zoned = Temporal.Instant.fromEpochMilliseconds(now).toZonedDateTimeISO(TIME_ZONE);
 	// `to` <= `from` → la tranche passe minuit et se termine le lendemain.
 	const spansMidnight = window.to <= window.from;
 
@@ -719,7 +729,7 @@ function isDailyWindowActive(period: AlertPeriod, window: DailyWindow, now: Temp
 		const to = atTime(spansMidnight ? day.add({ days: 1 }) : day, window.to);
 		if (from === null || to === null) continue;
 
-		if (Temporal.Instant.compare(now, from) >= 0 && Temporal.Instant.compare(now, to) < 0) return true;
+		if (now >= from.epochMilliseconds && now < to.epochMilliseconds) return true;
 	}
 
 	return false;
@@ -736,9 +746,7 @@ function isDayInEnvelope(period: AlertPeriod, day: Temporal.PlainDate): boolean 
 }
 
 /** Borne de début : minuit pour une date seule, l'instant exact pour un « AAAA-MM-JJTHH:MM ». */
-function periodStart(value: string): Temporal.Instant | null {
-	return hasTime(value) ? toInstant(value) : startOfDay(value);
-}
+const periodStart = memoize((value) => (hasTime(value) ? toInstant(value) : startOfDay(value)));
 
 /**
  * La fin d'une période, exclue, tranche horaire comprise. Une tranche de nuit (« 21:00 → 05:00 ») qui
@@ -754,9 +762,7 @@ function envelopeEnd(period: AlertPeriod): Temporal.Instant | null {
 }
 
 /** Borne de fin : exclusive. Une date seule couvre toute la journée, une heure précise arrête net. */
-function periodEnd(value: string): Temporal.Instant | null {
-	return hasTime(value) ? toInstant(value) : startOfDay(value, 1);
-}
+const periodEnd = memoize((value) => (hasTime(value) ? toInstant(value) : startOfDay(value, 1)));
 
 function hasTime(value: string): boolean {
 	return value.includes("T");
@@ -787,13 +793,13 @@ function atTime(day: Temporal.PlainDate, time: string): Temporal.Instant | null 
 }
 
 /** Partie date d'une borne, qu'elle porte ou non une heure. */
-function plainDate(value: string): Temporal.PlainDate | null {
+const plainDate = memoize((value): Temporal.PlainDate | null => {
 	try {
 		return Temporal.PlainDate.from(value.slice(0, 10));
 	} catch {
 		return null;
 	}
-}
+});
 
 /**
  * L'empreinte d'une alerte telle que le flux la donne : son texte, sa cause et son effet, son impact,

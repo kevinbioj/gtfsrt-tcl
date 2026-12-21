@@ -1,7 +1,5 @@
-import { unzipSync } from "fflate";
-
-import { parseCsv } from "../gtfs-rt/load-static-gtfs.js";
-import { parseServiceTime, signatureOf } from "../gtfs-rt/use-static-gtfs.js";
+import { parseCsv, parseServiceTime, readArchiveFile } from "../gtfs-rt/gtfs-files.js";
+import { signatureOf } from "../gtfs-rt/use-static-gtfs.js";
 import type { Coordinates } from "../utils/geometry.js";
 
 /**
@@ -35,8 +33,6 @@ export type PysaeGtfs = {
 	trips: Map<string, PysaeTrip>;
 };
 
-const FILES = new Set(["routes.txt", "stops.txt", "trips.txt", "stop_times.txt"]);
-
 /**
  * Télécharge le GTFS d'un groupe Pysae, à moins qu'il n'ait pas changé depuis la version `signature` —
  * Pysae ne répond pas aux requêtes HEAD, mais honore `If-None-Match`. `"unchanged"` dans ce cas,
@@ -54,11 +50,8 @@ export async function fetchPysaeGtfs(
 			return undefined;
 		}
 
-		const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
-			filter: (file) => FILES.has(file.name),
-		});
-		const decoder = new TextDecoder();
-		const read = (name: string) => (files[name] === undefined ? "" : decoder.decode(files[name]));
+		const archive = new Uint8Array(await response.arrayBuffer());
+		const read = (name: string) => readArchiveFile(archive, name) ?? new Uint8Array();
 
 		const gtfs = { routeNames: buildRouteNames(read("routes.txt")), trips: buildTrips(read("trips.txt")) };
 		attachStopTimes(read("stop_times.txt"), buildStops(read("stops.txt")), gtfs.trips);
@@ -69,7 +62,7 @@ export async function fetchPysaeGtfs(
 	}
 }
 
-function buildRouteNames(csv: string): Map<string, string> {
+function buildRouteNames(csv: Uint8Array): Map<string, string> {
 	const names = new Map<string, string>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
@@ -87,7 +80,7 @@ function buildRouteNames(csv: string): Map<string, string> {
 	return names;
 }
 
-function buildStops(csv: string): Map<string, { name: string; position: Coordinates | undefined }> {
+function buildStops(csv: Uint8Array): Map<string, { name: string; position: Coordinates | undefined }> {
 	const stops = new Map<string, { name: string; position: Coordinates | undefined }>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
@@ -112,7 +105,7 @@ function buildStops(csv: string): Map<string, { name: string; position: Coordina
 	return stops;
 }
 
-function buildTrips(csv: string): Map<string, PysaeTrip> {
+function buildTrips(csv: Uint8Array): Map<string, PysaeTrip> {
 	const trips = new Map<string, PysaeTrip>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
@@ -131,7 +124,7 @@ function buildTrips(csv: string): Map<string, PysaeTrip> {
 }
 
 function attachStopTimes(
-	csv: string,
+	csv: Uint8Array,
 	stops: ReadonlyMap<string, { name: string; position: Coordinates | undefined }>,
 	trips: Map<string, PysaeTrip>,
 ) {

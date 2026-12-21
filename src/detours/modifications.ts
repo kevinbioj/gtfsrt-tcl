@@ -420,6 +420,7 @@ function pushCancellations(
 ) {
 	for (const { enabled, selection } of sets) {
 		if (!enabled) continue;
+		index.routes.add(routeId);
 		if (selection.kind === "range") {
 			const key = `${routeId}|${directionId}`;
 			const window: CancelWindow = { ...entry, from: selection.from, to: selection.to };

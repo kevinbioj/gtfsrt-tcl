@@ -1771,22 +1771,22 @@ function departuresFor(
 				const meta = gtfs.trips.get(tripId);
 				if (meta === undefined || meta.routeId !== routeId || meta.directionId !== directionId) continue;
 
-				const origin = gtfs.tripStopSequences.get(tripId)?.[0];
+				const origin = gtfs.tripStopSequences.stopIds(tripId)?.[0];
 				const departure = gtfs.tripDepartures.get(tripId);
 				const patternId = gtfs.tripPatterns.get(tripId);
 				if (origin === undefined || departure === undefined || patternId === undefined) continue;
 				if (patternIds !== null && !patternIds.includes(patternId)) continue;
 
-				const key = `${origin.stopId}|${departure}`;
+				const key = `${origin}|${departure}`;
 				const known = departures.get(key);
 				if (known !== undefined) {
 					known.patternIds.add(patternId);
 					continue;
 				}
 				departures.set(key, {
-					stopId: origin.stopId,
+					stopId: origin,
 					departure,
-					name: gtfs.stopNames.get(origin.stopId) ?? origin.stopId,
+					name: gtfs.stopNames.get(origin) ?? origin,
 					headsign: meta.headsign,
 					patternIds: new Set([patternId]),
 				});
@@ -1828,7 +1828,7 @@ function departureDays(
 				const meta = gtfs.trips.get(tripId);
 				if (meta === undefined || meta.routeId !== routeId || meta.directionId !== directionId) continue;
 
-				const origin = gtfs.tripStopSequences.get(tripId)?.[0];
+				const origin = gtfs.tripStopSequences.stopIds(tripId)?.[0];
 				const departure = gtfs.tripDepartures.get(tripId);
 				const patternId = gtfs.tripPatterns.get(tripId);
 				if (origin === undefined || departure === undefined || patternId === undefined) continue;
@@ -1836,16 +1836,16 @@ function departureDays(
 				if (midnight + arrival <= nowSeconds) continue;
 				if (!isActive(periods, Temporal.Instant.fromEpochMilliseconds((midnight + departure) * 1000))) continue;
 
-				const key = `${origin.stopId}|${departure}`;
+				const key = `${origin}|${departure}`;
 				const known = departures.get(key);
 				if (known !== undefined) {
 					known.patterns.add(patternId);
 					continue;
 				}
 				departures.set(key, {
-					stopId: origin.stopId,
+					stopId: origin,
 					departure,
-					name: gtfs.stopNames.get(origin.stopId) ?? origin.stopId,
+					name: gtfs.stopNames.get(origin) ?? origin,
 					headsign: meta.headsign,
 					patternIds: [],
 					patterns: new Set([patternId]),

@@ -21,7 +21,7 @@ const SCALE = 1e5;
  * L'arrondi se fait sur la coordonnée et non sur l'écart : arrondir les écarts ferait dériver le
  * tracé, chaque erreur s'ajoutant à la précédente tout au long de la polyligne.
  */
-export function encodePolyline(points: readonly Coordinates[]): string {
+export function encodePolyline(points: Iterable<Coordinates>): string {
 	let encoded = "";
 	let previousLatitude = 0;
 	let previousLongitude = 0;

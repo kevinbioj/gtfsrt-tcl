@@ -5,8 +5,52 @@ const DEGREES_TO_RADIANS = Math.PI / 180;
 
 export type Coordinates = { latitude: number; longitude: number };
 
-/** Un point d'une polyligne : ses coordonnées et son abscisse curviligne depuis l'origine. */
-export type ShapePoint = Coordinates & { distance: number };
+/**
+ * Une polyligne et l'abscisse curviligne de chacun de ses points depuis l'origine, en colonnes : les
+ * tracés du GTFS comptent huit cent mille points, qu'autant d'objets feraient peser quatre fois plus.
+ */
+export class Polyline {
+	readonly latitudes: Float64Array;
+	readonly longitudes: Float64Array;
+	/** Abscisse de chaque point, cumulée d'un point au suivant à vol d'oiseau. */
+	readonly distances: Float64Array;
+
+	constructor(latitudes: Float64Array, longitudes: Float64Array, distances: Float64Array) {
+		this.latitudes = latitudes;
+		this.longitudes = longitudes;
+		this.distances = distances;
+	}
+
+	/** La polyligne qui passe par ces points, ses abscisses mesurées au passage. */
+	static through(latitudes: Float64Array, longitudes: Float64Array): Polyline {
+		const polyline = new Polyline(latitudes, longitudes, new Float64Array(latitudes.length));
+		let distance = 0;
+		for (let index = 1; index < polyline.length; index += 1) {
+			distance += haversine(polyline.pointAt(index - 1), polyline.pointAt(index));
+			polyline.distances[index] = distance;
+		}
+		return polyline;
+	}
+
+	/** Nombre de points. */
+	get length(): number {
+		return this.distances.length;
+	}
+
+	/** Longueur totale, en kilomètres. */
+	get extent(): number {
+		return this.distances.at(-1) ?? 0;
+	}
+
+	/** Le point de ce rang, qui doit exister. */
+	pointAt(index: number): Coordinates {
+		return { latitude: this.latitudes[index] as number, longitude: this.longitudes[index] as number };
+	}
+
+	*[Symbol.iterator](): Generator<Coordinates> {
+		for (let index = 0; index < this.length; index += 1) yield this.pointAt(index);
+	}
+}
 
 /** Distance à vol d'oiseau entre deux points. */
 export function haversine(from: Coordinates, to: Coordinates): number {
@@ -75,7 +119,7 @@ export type ShapeProjection = {
  * et la polyligne entière est reprise.
  */
 export function projectOnShape(
-	shape: ShapePoint[],
+	shape: Polyline,
 	point: Coordinates,
 	window?: { from: number; to: number },
 ): ShapeProjection | undefined {
@@ -87,23 +131,44 @@ export function projectOnShape(
 	return window === undefined ? undefined : nearestSegment(shape, point, undefined);
 }
 
+/** Le calcul de {@link projectOnSegment}, déroulé sur les colonnes : rien ne s'alloue par segment. */
 function nearestSegment(
-	shape: ShapePoint[],
+	{ latitudes, longitudes, distances }: Polyline,
 	point: Coordinates,
 	window: { from: number; to: number } | undefined,
 ): ShapeProjection | undefined {
-	let best: ShapeProjection | undefined;
+	const perLatitude = EARTH_RADIUS * DEGREES_TO_RADIANS;
+	let bestIndex = -1;
+	let bestOffset = Number.POSITIVE_INFINITY;
+	let bestFraction = 0;
 
-	for (let index = 0; index < shape.length - 1; index += 1) {
-		const start = shape[index] as ShapePoint;
-		const end = shape[index + 1] as ShapePoint;
-		if (window !== undefined && (end.distance < window.from || start.distance > window.to)) continue;
+	for (let index = 0; index < distances.length - 1; index += 1) {
+		if (window !== undefined) {
+			if ((distances[index + 1] as number) < window.from) continue;
+			// Les abscisses ne font que croître : plus rien, au-delà, ne tombe dans la plage.
+			if ((distances[index] as number) > window.to) break;
+		}
 
-		const { offset, fraction } = projectOnSegment(point, start, end);
-		if (best !== undefined && offset >= best.offset) continue;
+		const latitude = latitudes[index] as number;
+		const longitude = longitudes[index] as number;
+		const perLongitude = EARTH_RADIUS * DEGREES_TO_RADIANS * Math.cos(latitude * DEGREES_TO_RADIANS);
+		const segmentX = ((longitudes[index + 1] as number) - longitude) * perLongitude;
+		const segmentY = ((latitudes[index + 1] as number) - latitude) * perLatitude;
+		const pointX = (point.longitude - longitude) * perLongitude;
+		const pointY = (point.latitude - latitude) * perLatitude;
 
-		best = { distance: start.distance + (end.distance - start.distance) * fraction, offset };
+		const lengthSquared = segmentX * segmentX + segmentY * segmentY;
+		const fraction =
+			lengthSquared === 0 ? 0 : Math.min(1, Math.max(0, (pointX * segmentX + pointY * segmentY) / lengthSquared));
+		const offset = Math.hypot(pointX - fraction * segmentX, pointY - fraction * segmentY);
+		if (bestIndex !== -1 && offset >= bestOffset) continue;
+
+		bestIndex = index;
+		bestOffset = offset;
+		bestFraction = fraction;
 	}
 
-	return best;
+	if (bestIndex === -1) return undefined;
+	const start = distances[bestIndex] as number;
+	return { distance: start + ((distances[bestIndex + 1] as number) - start) * bestFraction, offset: bestOffset };
 }

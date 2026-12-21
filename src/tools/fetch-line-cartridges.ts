@@ -1,10 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { unzipSync } from "fflate";
-
 import { LINE_CARTRIDGES_DIR, STATIC_GTFS_URL } from "../config.js";
-import { parseCsv } from "../gtfs-rt/load-static-gtfs.js";
+import { parseCsv, readArchiveFile } from "../gtfs-rt/gtfs-files.js";
 
 /**
  * Télécharge le pictogramme de chaque ligne du GTFS statique depuis la carte interactive de TCL, et le
@@ -64,13 +62,10 @@ async function fetchRouteIds(): Promise<string[]> {
 	const response = await fetch(STATIC_GTFS_URL);
 	if (!response.ok) throw new Error(`Failed to fetch static GTFS (HTTP ${response.status}).`);
 
-	const files = unzipSync(new Uint8Array(await response.arrayBuffer()), {
-		filter: (file) => file.name === "routes.txt",
-	});
-	const routes = files["routes.txt"];
+	const routes = readArchiveFile(new Uint8Array(await response.arrayBuffer()), "routes.txt");
 	if (routes === undefined) throw new Error("Static GTFS has no routes.txt.");
 
-	const rows = parseCsv(new TextDecoder().decode(routes));
+	const rows = parseCsv(routes);
 	const header = rows.next().value;
 	const idCol = header ? header.indexOf("route_id") : -1;
 	if (idCol === -1) throw new Error("routes.txt has no route_id column.");

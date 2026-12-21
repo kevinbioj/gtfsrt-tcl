@@ -1,11 +1,8 @@
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { GTFS_LOADER_HEAP_MB } from "../config.js";
-import type { Coordinates, ShapePoint } from "../utils/geometry.js";
-import { detachTables, type PackedTables, ScheduleTable, ShapeTable } from "./packed-tables.js";
-
-export type { ShapePoint };
+import type { Coordinates, Polyline } from "../utils/geometry.js";
+import { type PackedTables, TripSchedules, type UnpackedGtfs, unpackTables } from "./packed-tables.js";
 
 export type RouteDirection = { directionId: number; headsigns: string[] };
 
@@ -71,13 +68,14 @@ export const SERVICE_ADDED = 1;
 export const SERVICE_REMOVED = 2;
 
 /**
- * Une table qu'on ne fait que consulter : une `Map`, ou l'une des tables compactées que le processus
- * de chargement transmet (cf. `ScheduleTable`, `ShapeTable`). Ce qu'elle rend se lit sans se modifier.
+ * Une table qu'on ne fait que consulter : une `Map`, ou l'une de celles qui se lisent dans les colonnes
+ * que le processus de chargement transmet (cf. `unpackTables`). Ce qu'elle rend se lit sans se modifier.
  */
 export interface Lookup<K, V> {
 	get(key: K): V | undefined;
 	has(key: K): boolean;
 	readonly size: number;
+	[Symbol.iterator](): Iterator<[K, V]>;
 }
 
 /** L'enveloppe des quais du GTFS, en degrés. */
@@ -98,7 +96,7 @@ export type StaticGtfs = {
 	 */
 	routePatterns: Map<string, Map<number, RoutePattern[]>>;
 	/** tripId → identifiant du tracé qu'il emprunte (cf. {@link RoutePattern}). */
-	tripPatterns: Map<string, string>;
+	tripPatterns: Lookup<string, string>;
 	/** routeId → nom commercial de la ligne (`route_short_name`) : « C1 », « T3 ». */
 	routeNames: Map<string, string>;
 	/**
@@ -118,14 +116,14 @@ export type StaticGtfs = {
 	/** agencyId → nom de l'agence (`agency.txt`). */
 	agencies: Map<string, string>;
 	/** tripId → horaire théorique ordonné (pour réinsérer un arrêt supprimé absent du temps réel). */
-	tripStopSequences: Lookup<string, TripStop[]>;
+	tripStopSequences: TripSchedules;
 	/**
 	 * tripId → départ théorique du premier arrêt, en secondes depuis minuit de la journée de service
 	 * — donc au-delà de 86 400 pour une course qui déborde sur le lendemain, comme le GTFS l'écrit.
 	 */
-	tripDepartures: Map<string, number>;
+	tripDepartures: Lookup<string, number>;
 	/** tripId → arrivée théorique au dernier arrêt, dans la même unité que {@link tripDepartures}. */
-	tripArrivals: Map<string, number>;
+	tripArrivals: Lookup<string, number>;
 	/** serviceId → jours desservis et enveloppe de validité (`calendar.txt`). */
 	calendars: Map<string, ServiceCalendar>;
 	/**
@@ -136,12 +134,12 @@ export type StaticGtfs = {
 	/** serviceId → courses de ce service : l'index inverse de `trips.txt`. */
 	serviceTrips: Map<string, string[]>;
 	/** tripId → clé de la course qu'il assure, celle que toutes ses versions partagent (cf. {@link courseVersions}). */
-	tripCourseKeys: Map<string, string>;
+	tripCourseKeys: Lookup<string, string>;
 	/**
 	 * Clé de course → les identifiants qui la décrivent, un par service : mêmes ligne, sens, quai de
 	 * départ et horaire, mais un `trip_id` différent par service qui l'assure.
 	 */
-	courseVersions: Map<string, string[]>;
+	courseVersions: Lookup<string, string[]>;
 	/** stopId → libellé de l'arrêt, tel que le GTFS l'écrit. Les stations n'y figurent pas. */
 	stopNames: Map<string, string>;
 	/** stopId → coordonnées du quai. */
@@ -149,9 +147,9 @@ export type StaticGtfs = {
 	/** L'enveloppe des quais, ou `null` pour un GTFS qui n'en situe aucun. */
 	stopBounds: StopBounds | null;
 	/** tripId → ligne, sens et destination théoriques. */
-	trips: Map<string, TripMeta>;
+	trips: Lookup<string, TripMeta>;
 	/** shapeId → tracé de la course, chaque point portant son abscisse curviligne en kilomètres. */
-	shapes: Lookup<string, ShapePoint[]>;
+	shapes: Map<string, Polyline>;
 	/**
 	 * areaId → libellé des zones tarifaires : celles d'`areas.txt` (Fares v2) s'il y en a, sinon les
 	 * `zone_id` que portent les quais. C'est ce parmi quoi l'on choisit la zone d'un arrêt provisoire.
@@ -172,10 +170,10 @@ export type RouteColors = { color: string; textColor: string };
 export type Station = { name: string; coordinates: Coordinates | null };
 
 /**
- * Ce que le processus de chargement transmet : le GTFS sans ses deux grosses tables, qui voyagent à
- * part, compactées (cf. `packTables`).
+ * Ce que le processus de chargement transmet tel quel : le GTFS sans ce qui se rapporte à chaque course
+ * ni ses tracés, qui voyagent à part, en colonnes (cf. {@link PackedTables}).
  */
-export type LoadedGtfs = Omit<StaticGtfs, "tripStopSequences" | "shapes">;
+export type LoadedGtfs = Omit<StaticGtfs, keyof UnpackedGtfs>;
 
 /** Le message du processus de chargement : le GTFS et sa signature, ou rien en cas d'échec. */
 export type LoaderMessage =
@@ -195,7 +193,7 @@ export function emptyGtfs(): StaticGtfs {
 		routeSortOrders: new Map(),
 		routeAgencies: new Map(),
 		agencies: new Map(),
-		tripStopSequences: new Map(),
+		tripStopSequences: new TripSchedules(),
 		tripDepartures: new Map(),
 		tripArrivals: new Map(),
 		calendars: new Map(),
@@ -221,8 +219,8 @@ let currentInterval: NodeJS.Timeout | undefined;
  *
  * Il se charge dans un processus à part (cf. `loadGtfs`) : le GTFS de TCL est lourd — près de trois
  * millions d'horaires —, et le lire ici gèlerait les feeds et l'interface plusieurs secondes, puis
- * garderait des centaines de mégaoctets d'objets. Le processus rend ses deux grosses tables compactées
- * en tableaux typés, et se termine en emportant ce que leur lecture lui a coûté.
+ * garderait des centaines de mégaoctets d'objets. Le processus rend ses grosses tables en colonnes, et
+ * se termine en emportant ce que leur lecture lui a coûté.
  *
  * Un chargement en échec garde le GTFS précédent. Faute du tout premier, c'est un GTFS vide : le temps
  * réel se publie alors tel que SIRI Lite le donne, sans rien de ce qui se saisit, jusqu'à ce que la
@@ -274,23 +272,19 @@ export async function useStaticGtfs(url: string, checkInterval: number, onReload
  * `undefined` si le chargement échoue — archive introuvable, mal formée, ou processus à court de
  * mémoire.
  *
- * Un processus, et non un worker : la lecture coûte plus d'un gigaoctet, et l'allocateur garde pour
- * le processus ce qu'un worker lui a rendu en se terminant — près de 600 Mo de plus, à demeure. Un
- * processus qui se termine, lui, rend tout au système. Le GTFS revient sérialisé par V8, tables
- * compactées comprises (cf. `packTables`).
+ * Un processus, et non un worker : la lecture coûte des centaines de mégaoctets, et l'allocateur garde
+ * pour le processus ce qu'un worker lui a rendu en se terminant. Un processus qui se termine, lui, rend
+ * tout au système. Le GTFS revient sérialisé par V8 (cf. `PackedTables`).
  */
 async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: string | null } | undefined> {
 	// En développement (tsx), le module se lit en .ts ; construit, en .js. Le processus hérite des
-	// options de celui-ci — le chargeur de tsx compris —, plafond du tas en plus.
+	// options de celui-ci, le chargeur de tsx compris.
 	const loaderPath = fileURLToPath(
 		new URL(import.meta.url.endsWith(".ts") ? "./static-gtfs.loader.ts" : "./static-gtfs.loader.js", import.meta.url),
 	);
 
 	const message = await new Promise<LoaderMessage | undefined>((resolve) => {
-		const child = fork(loaderPath, [url], {
-			serialization: "advanced",
-			execArgv: [...process.execArgv, `--max-old-space-size=${GTFS_LOADER_HEAP_MB}`],
-		});
+		const child = fork(loaderPath, [url], { serialization: "advanced" });
 		let received: LoaderMessage | undefined;
 		child.once("message", (value) => {
 			received = value as LoaderMessage;
@@ -307,12 +301,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 	if (message === undefined || !message.ok) return undefined;
 
 	const startedAt = performance.now();
-	const packed = detachTables(message.packed);
-	const data: StaticGtfs = {
-		...message.data,
-		tripStopSequences: new ScheduleTable(packed.schedules),
-		shapes: new ShapeTable(packed.shapes),
-	};
+	const data: StaticGtfs = { ...message.data, ...unpackTables(message.packed) };
 	console.log(
 		`✓ Static GTFS ready in the main thread in ${Math.round(performance.now() - startedAt)}ms (heap ${Math.round(process.memoryUsage().heapUsed / 1e6)} MB, rss ${Math.round(process.memoryUsage().rss / 1e6)} MB).`,
 	);
@@ -347,25 +336,8 @@ export async function fetchSignature(url: string): Promise<string | null> {
 
 /**
  * La clé d'une course : sa ligne, son sens, le quai de son premier arrêt et son départ en secondes
- * depuis le minuit de la journée de service (cf. `buildCourses`).
+ * depuis le minuit de la journée de service (cf. {@link StaticGtfs.courseVersions}).
  */
 export function courseKey(routeId: string, directionId: number, stopId: string, departure: number): string {
 	return `${routeId}|${directionId}|${stopId}|${departure}`;
-}
-
-/**
- * Un horaire GTFS (« 07:04:00 ») en secondes depuis minuit de la journée de service, ou `NaN` s'il
- * ne s'écrit pas ainsi. Les heures au-delà de 24 sont légitimes et se conservent telles quelles :
- * « 25:10:00 » est une course de la journée de la veille qui déborde sur le lendemain.
- */
-export function parseServiceTime(value: string): number {
-	const parts = value.split(":");
-	if (parts.length < 2) return Number.NaN;
-
-	const hours = Number.parseInt(parts[0] ?? "", 10);
-	const minutes = Number.parseInt(parts[1] ?? "", 10);
-	const seconds = parts.length > 2 ? Number.parseInt(parts[2] ?? "", 10) : 0;
-	if (Number.isNaN(hours) || Number.isNaN(minutes) || Number.isNaN(seconds)) return Number.NaN;
-
-	return hours * 3600 + minutes * 60 + seconds;
 }

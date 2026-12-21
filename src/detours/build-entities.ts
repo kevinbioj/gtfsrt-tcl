@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type GtfsRealtime from "gtfs-realtime-bindings";
 
 import { FINISHED_TRIP_RETENTION, MAX_DETOUR_JUNCTION_OFFSET, TRIP_MODIFICATIONS_HORIZON } from "../config.js";
-import { serviceDaysBetween } from "../gtfs-rt/scheduled-trips.js";
+import { serviceDaysBetween, tripsServing } from "../gtfs-rt/scheduled-trips.js";
 import {
 	type AlertPeriod,
 	type CancelIndex,
@@ -14,11 +14,11 @@ import {
 } from "../gtfs-rt/use-service-alerts.js";
 import type { StaticGtfs, TripStop } from "../gtfs-rt/use-static-gtfs.js";
 import { encodePolyline } from "../utils/encode-polyline.js";
-import type { Coordinates } from "../utils/geometry.js";
+import type { Coordinates, Polyline } from "../utils/geometry.js";
 import { NETWORK } from "../utils/network.js";
 import { rangeOn, removesStops, type SegmentBounds } from "./bounds.js";
 import type { ResolvedModification } from "./modifications.js";
-import { type DrawnPath, spliceShape } from "./splice-shape.js";
+import { type DrawnPath, type SpliceOutcome, spliceShape } from "./splice-shape.js";
 import { type DetourTerminus, type ProvisionalStop, provisionalStopUid } from "./store.js";
 
 /**
@@ -165,13 +165,16 @@ export function buildDetourEntities(
 	const served = new Set<string>();
 	/** Les tracés recousus, par itinéraire d'origine et combinaison de tronçons. */
 	const splicedShapes = new Map<string, SplicedShape | null>();
+	/** Les tronçons que porte chaque tracé, par ligne et sens : toutes ses courses ont les mêmes arrêts. */
+	const placedOnPattern = new Map<readonly Candidate[], Map<string, Applicable[]>>();
+	const modifiedRoutes = new Set([...candidates.values()].flat().map((candidate) => candidate.routeId));
 
 	for (const day of days) {
 		/** Les courses du jour qui reçoivent exactement les mêmes modifications et le même itinéraire. */
 		const groups = new Map<string, Group>();
 
 		for (const serviceId of day.services) {
-			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+			for (const tripId of tripsServing(gtfs, serviceId, modifiedRoutes)) {
 				const meta = gtfs.trips.get(tripId);
 				if (meta === undefined) continue;
 
@@ -185,31 +188,46 @@ export function buildDetourEntities(
 				if (departure === undefined || arrival === undefined) continue;
 				if (day.midnight + arrival < retainedSince || day.midnight + departure >= horizon) continue;
 
+				const patternId = gtfs.tripPatterns.get(tripId);
+				const stopIds = gtfs.tripStopSequences.stopIds(tripId);
+				if (patternId === undefined || stopIds === undefined) continue;
+				let placements = placedOnPattern.get(applicable);
+				if (placements === undefined) {
+					placements = new Map();
+					placedOnPattern.set(applicable, placements);
+				}
+				let placed = placements.get(patternId);
+				if (placed === undefined) {
+					placed = matchOnPattern(applicable, stopIds, patternId);
+					placements.set(patternId, placed);
+				}
+				if (placed.length === 0) continue;
+
 				// Annulée, la course ne roule pas : elle n'a pas d'itinéraire à modifier.
 				if (isCancelled(cancelIndex, gtfs, tripId, day.midnight)) continue;
-
-				const schedule = gtfs.tripStopSequences.get(tripId);
-				if (schedule === undefined) continue;
 
 				// Chaque tronçon se jauge au passage de la course à ses bornes, comme les arrêts supprimés des
 				// trip updates : la course qui n'atteint la déviation qu'après sa fin ne la prend pas, celle
 				// partie avant son début mais qui l'atteint pendant la prend. Une déviation de ce soir se lit
 				// dès ce matin, sur les courses de ce soir.
-				const placed = matchOnTrip(applicable, schedule, gtfs.tripPatterns.get(tripId));
 				for (const entry of placed) served.add(entry.candidate.label);
-				const departsAt = Temporal.Instant.fromEpochMilliseconds((day.midnight + departure) * 1000);
 				// Ce n'est qu'entre les tronçons qui valent pour cette course que la priorité départage.
 				const matched = yieldToPriority(
 					placed.filter((entry) =>
 						passesDuring(
 							entry.candidate.periods,
 							day.midnight,
-							[(schedule[entry.startIndex] as TripStop).arrival, (schedule[entry.endIndex] as TripStop).arrival],
-							departsAt,
+							[
+								gtfs.tripStopSequences.arrivalAt(tripId, entry.startIndex),
+								gtfs.tripStopSequences.arrivalAt(tripId, entry.endIndex),
+							],
+							(day.midnight + departure) * 1000,
 						),
 					),
 				);
 				if (matched.length === 0) continue;
+				const schedule = gtfs.tripStopSequences.get(tripId);
+				if (schedule === undefined) continue;
 
 				// Les deux natures de tronçon se séparent ici. Seuls ceux qui suppriment se replient entre eux ;
 				// un tronçon de tracé seul ne remplace rien, et n'a rien à replier.
@@ -351,10 +369,13 @@ export function countSelectableTrips(
 	const counts = new Map<string, number>();
 	const horizon = nowSeconds + TRIP_MODIFICATIONS_HORIZON;
 	const retainedSince = nowSeconds - FINISHED_TRIP_RETENTION;
+	const routeIds = new Set([routeId]);
+	/** Les bornes tombent-elles sur ce tracé ? Toutes ses courses ont les mêmes arrêts. */
+	const carried = new Map<string, boolean>();
 
 	for (const day of serviceDaysBetween(gtfs, retainedSince, horizon)) {
 		for (const serviceId of day.services) {
-			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+			for (const tripId of tripsServing(gtfs, serviceId, routeIds)) {
 				const meta = gtfs.trips.get(tripId);
 				if (meta === undefined || meta.routeId !== routeId || meta.directionId !== directionId) continue;
 
@@ -363,10 +384,15 @@ export function countSelectableTrips(
 				if (departure === undefined || arrival === undefined) continue;
 				if (day.midnight + arrival < retainedSince || day.midnight + departure >= horizon) continue;
 
-				const schedule = gtfs.tripStopSequences.get(tripId);
+				const stopIds = gtfs.tripStopSequences.stopIds(tripId);
 				const patternId = gtfs.tripPatterns.get(tripId);
-				if (schedule === undefined || patternId === undefined) continue;
-				if (rangeOn(schedule, bounds) === undefined) continue;
+				if (stopIds === undefined || patternId === undefined) continue;
+				let carries = carried.get(patternId);
+				if (carries === undefined) {
+					carries = rangeOn(asStops(stopIds), bounds) !== undefined;
+					carried.set(patternId, carries);
+				}
+				if (!carries) continue;
 
 				counts.set(patternId, (counts.get(patternId) ?? 0) + 1);
 			}
@@ -492,24 +518,26 @@ function collectCandidates(
 	return candidates;
 }
 
+/** Une suite de quais telle que `rangeOn` la lit. */
+function asStops(stopIds: readonly string[]): { stopId: string }[] {
+	return stopIds.map((stopId) => ({ stopId }));
+}
+
 /**
- * Les tronçons que l'horaire théorique de cette course porte, dans l'ordre où elle les rencontre.
+ * Les tronçons que porte ce tracé, dans l'ordre où ses courses les rencontrent.
  *
- * Un tronçon n'est retenu que si l'horaire porte ses DEUX bornes, dans l'ordre : c'est ce qui écarte
+ * Un tronçon n'est retenu que si le tracé porte ses DEUX bornes, dans l'ordre : c'est ce qui écarte
  * les branches et les services partiels qui ne passent pas par le segment dévié, sans avoir à les
  * deviner. Sans borne aval, la course n'a qu'à desservir la borne amont : la plage va jusqu'à son
- * dernier arrêt. S'il nomme des tracés, la course doit en plus emprunter l'un d'eux.
+ * dernier arrêt. S'il nomme des tracés, celui-ci doit en plus en faire partie.
  */
-function matchOnTrip(
-	candidates: readonly Candidate[],
-	schedule: TripStop[],
-	patternId: string | undefined,
-): Applicable[] {
+function matchOnPattern(candidates: readonly Candidate[], stopIds: readonly string[], patternId: string): Applicable[] {
 	const matched: Applicable[] = [];
+	const sequence = asStops(stopIds);
 
 	for (const candidate of candidates) {
-		if (candidate.patternIds !== null && (patternId === undefined || !candidate.patternIds.has(patternId))) continue;
-		const range = rangeOn(schedule, candidate);
+		if (candidate.patternIds !== null && !candidate.patternIds.has(patternId)) continue;
+		const range = rangeOn(sequence, candidate);
 		if (range !== undefined) matched.push({ candidate, startIndex: range.start, endIndex: range.end });
 	}
 
@@ -728,8 +756,8 @@ function signatureOf(modification: Modification): string {
 	);
 }
 
-/** Un tracé recousu et publié : son identifiant, ses points, et d'où chacun vient (cf. `spliceShape`). */
-type SplicedShape = { shapeId: string; points: Coordinates[]; origins: (number | null)[] };
+/** Un tracé recousu et publié. */
+type SplicedShape = { shapeId: string };
 
 /**
  * Le tracé dévié correspondant à l'itinéraire d'origine de ces courses, en l'inscrivant au feed au
@@ -774,7 +802,7 @@ function buildShape(
 		return null;
 	}
 
-	const outcome = spliceShape(original, paths);
+	const { outcome, encodedPolyline } = spliceOnce(original, fingerprint, paths);
 	if (!outcome.ok) {
 		problems.add(`${parts} — ${group.shapeId} : tracé ou itinéraire réduit à moins de deux points.`);
 		return null;
@@ -797,8 +825,51 @@ function buildShape(
 	}
 
 	const shapeId = `${NETWORK}:DEV:${parts}:${suffixOf(group.shapeId)}:${fingerprint}`;
-	shapes.set(shapeId, { shapeId, encodedPolyline: encodePolyline(outcome.points) });
-	return { shapeId, points: outcome.points, origins: outcome.origins };
+	shapes.set(shapeId, { shapeId, encodedPolyline });
+	return { shapeId };
+}
+
+/** Une recouture déjà faite, et les tracés dont elle est issue. */
+type Splice = { paths: readonly DrawnPath[]; outcome: SpliceOutcome; encodedPolyline: string };
+
+/**
+ * Les recoutures déjà faites sur chaque tracé du GTFS, par combinaison de tronçons. Les entités se
+ * rebâtissent chaque minute quand les déclarations, elles, ne bougent que de loin en loin. Tout part
+ * avec le GTFS qui portait ces tracés.
+ */
+const splices = new WeakMap<Polyline, Map<string, Splice>>();
+/** Au-delà, les recoutures d'un tracé s'oublient : des déclarations closes les ont laissées là. */
+const SPLICES_PER_SHAPE = 32;
+
+/**
+ * La recouture de ces tracés, refaite seulement s'ils ont changé : l'empreinte ne dit rien du dessin,
+ * mais une déclaration enregistrée est relue de la base, et ses points sont alors une autre liste.
+ */
+function spliceOnce(original: Polyline, fingerprint: string, paths: readonly DrawnPath[]): Splice {
+	let known = splices.get(original);
+	if (known === undefined) {
+		known = new Map();
+		splices.set(original, known);
+	}
+
+	const previous = known.get(fingerprint);
+	const unchanged =
+		previous?.paths.length === paths.length &&
+		previous.paths.every(
+			(path, index) => path.points === paths[index]?.points && path.terminus === paths[index]?.terminus,
+		);
+	if (previous !== undefined && unchanged) return previous;
+
+	const outcome = spliceShape(original, paths);
+	const splice: Splice = {
+		paths,
+		// Une fois encodés, les points ne resservent pas.
+		outcome: outcome.ok ? { ...outcome, points: [], origins: [] } : outcome,
+		encodedPolyline: encodePolyline(outcome.ok ? outcome.points : []),
+	};
+	if (known.size >= SPLICES_PER_SHAPE) known.clear();
+	known.set(fingerprint, splice);
+	return splice;
 }
 
 function report(

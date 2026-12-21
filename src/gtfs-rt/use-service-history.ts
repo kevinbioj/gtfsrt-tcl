@@ -165,9 +165,9 @@ function scheduleOf(gtfs: StaticGtfs, tripId: string): CourseSchedule | undefine
 	const blockId = voitureOf(tripId);
 	if (blockId === undefined) return undefined;
 	const meta = gtfs.trips.get(tripId);
-	const stops = gtfs.tripStopSequences.get(tripId);
-	const first = stops?.[0];
-	const last = stops?.at(-1);
+	const stopIds = gtfs.tripStopSequences.stopIds(tripId);
+	const first = stopIds?.[0];
+	const last = stopIds?.at(-1);
 	const departure = gtfs.tripDepartures.get(tripId);
 	const arrival = gtfs.tripArrivals.get(tripId);
 	if (meta === undefined || first === undefined || last === undefined) return undefined;
@@ -176,8 +176,8 @@ function scheduleOf(gtfs: StaticGtfs, tripId: string): CourseSchedule | undefine
 		routeId: meta.routeId,
 		directionId: meta.directionId,
 		blockId,
-		departure: { stopId: first.stopId, time: departure },
-		arrival: { stopId: last.stopId, time: arrival },
+		departure: { stopId: first, time: departure },
+		arrival: { stopId: last, time: arrival },
 	};
 }
 

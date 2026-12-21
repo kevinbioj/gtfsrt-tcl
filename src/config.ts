@@ -28,12 +28,6 @@ export const STATIC_GTFS_URL = process.env.STATIC_GTFS_URL ?? "https://gtfs.bus-
  * signature (ETag/Last-Modified) et ne déclenche un retéléchargement que si le fichier a changé.
  */
 export const GTFS_CHECK_INTERVAL = Temporal.Duration.from({ minutes: 5 }).total("milliseconds");
-/**
- * Plafond du tas du processus qui charge le GTFS : il lit les 195 Mo de `stop_times.txt` d'une traite,
- * et dépasse de loin le plafond par défaut le temps du chargement. Il se termine aussitôt après, et sa
- * mémoire avec lui (cf. `useStaticGtfs`).
- */
-export const GTFS_LOADER_HEAP_MB = 3072;
 
 /**
  * Marge autour du créneau théorique d'une course — de son départ à son arrivée — au-delà de laquelle

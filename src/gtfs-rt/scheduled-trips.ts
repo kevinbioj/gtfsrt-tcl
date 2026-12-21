@@ -138,6 +138,34 @@ export function resolveServiceRun(
 	return best;
 }
 
+/** Service → les lignes de ses courses. */
+const serviceRoutes = new WeakMap<StaticGtfs, Map<string, ReadonlySet<string>>>();
+
+/**
+ * Les courses d'un service, s'il en assure sur l'une de ces lignes ; aucune sinon. Un service de TCL ne
+ * couvre guère qu'une ligne : ceux que rien ne concerne s'écartent d'un bloc, au lieu d'y parcourir des
+ * dizaines de milliers de courses par journée. L'index se bâtit à la première demande.
+ */
+export function tripsServing(
+	gtfs: StaticGtfs,
+	serviceId: string,
+	routeIds: { has(routeId: string): boolean },
+): readonly string[] {
+	let index = serviceRoutes.get(gtfs);
+	if (index === undefined) {
+		index = new Map();
+		for (const [service, tripIds] of gtfs.serviceTrips) {
+			index.set(service, new Set(tripIds.map((tripId) => gtfs.trips.get(tripId)?.routeId ?? "")));
+		}
+		serviceRoutes.set(gtfs, index);
+	}
+
+	for (const routeId of index.get(serviceId) ?? []) {
+		if (routeIds.has(routeId)) return gtfs.serviceTrips.get(serviceId) ?? [];
+	}
+	return [];
+}
+
 /** La clé sous laquelle une course est dite servie par le flux source (cf. `covered`). */
 export function tripRun(tripId: string, date: string): string {
 	return `${tripId}:${date}`;
@@ -179,11 +207,13 @@ export function scheduledTripUpdates(
 	const horizon = nowSeconds + TRIP_UPDATES_HORIZON;
 	const retainedSince = nowSeconds - FINISHED_TRIP_RETENTION;
 
+	// Sans arrêt supprimé ni annulation sur sa ligne, une course n'a rien à annoncer.
+	const concerned = new Set([...skipIndex.keys(), ...cancelIndex.routes]);
+	if (concerned.size === 0) return tripUpdates;
+
 	for (const { date, midnight, services } of serviceDaysBetween(gtfs, retainedSince, horizon)) {
 		for (const serviceId of services) {
-			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
-				if (covered.has(tripRun(tripId, date))) continue;
-
+			for (const tripId of tripsServing(gtfs, serviceId, concerned)) {
 				// La dernière arrivée, et non le départ : une course commencée il y a vingt minutes dessert
 				// encore des arrêts. Arrivée à son terminus, elle reste encore une heure dans le feed.
 				// Au-delà de l'horizon, elle attendra que la fenêtre la rattrape.
@@ -191,6 +221,7 @@ export function scheduledTripUpdates(
 				const arrival = gtfs.tripArrivals.get(tripId);
 				if (departure === undefined || arrival === undefined) continue;
 				if (midnight + arrival < retainedSince || midnight + departure >= horizon) continue;
+				if (covered.has(tripRun(tripId, date))) continue;
 
 				const cancelled = isCancelled(cancelIndex, gtfs, tripId, midnight);
 				// Sans arrêt supprimé sur sa ligne, une course qui n'est pas annulée n'a rien à annoncer : inutile
@@ -270,8 +301,15 @@ function buildTripUpdate(
 	nowSeconds: number,
 ): GtfsRealtime.transit_realtime.ITripUpdate | undefined {
 	const meta = gtfs.trips.get(tripId);
-	const schedule = gtfs.tripStopSequences.get(tripId);
-	if (meta === undefined || schedule === undefined) return undefined;
+	const stopIds = gtfs.tripStopSequences.stopIds(tripId);
+	if (meta === undefined || stopIds === undefined) return undefined;
+
+	// La plupart des courses ne desservent aucun arrêt supprimé : autant le voir avant de les bâtir.
+	const maySkip = skipIndex
+		.get(meta.routeId)
+		?.some((bucket) => bucket.directionId === meta.directionId && stopIds.some((stopId) => bucket.stopIds.has(stopId)));
+	const schedule = maySkip ? gtfs.tripStopSequences.get(tripId) : undefined;
+	if (schedule === undefined) return undefined;
 
 	const tripUpdate: GtfsRealtime.transit_realtime.ITripUpdate = {
 		trip: {
