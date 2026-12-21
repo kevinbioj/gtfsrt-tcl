@@ -200,12 +200,6 @@ importers:
       hono-rate-limiter:
         specifier: ^0.5.5
         version: 0.5.5(hono@5.0.3)
-      ts-pattern:
-        specifier: ^5.9.2
-        version: 5.9.2
-      tsx:
-        specifier: ^4.23.16
-        version: 4.23.16
     devDependencies:
       '@biomejs/biome':
         specifier: 2.6.11
@@ -213,6 +207,9 @@ importers:
       '@types/node':
         specifier: ^26.6.12
         version: 26.6.12
+      tsx:
+        specifier: ^4.23.16
+        version: 4.23.16
       typescript:
         specifier: ^7.1.2
         version: 7.1.2
@@ -800,9 +797,6 @@ packages:
     resolution: {integrity: sha512-e0votIpp4Uo2AJYSzVHV6xCcawuiez3DzqDAbrTc3YxBkplN6e+dM13ZeIcZnDg/QpSuU2zfZ3rzwY8ukEnaXw==}
     engines: {node: '>=14.14'}
 
-  ts-pattern@5.9.2:
-    resolution: {integrity: sha512-qAf+7M7Jjk7uebZeIo9uEzyintfuRtgHdzM9dqxRKcMi2dt76Ec+FH2wW3bnU9TuGLkZIJLoLs7cCQnU7Tu8ig==}
-
   tsx@4.23.16:
     resolution: {integrity: sha512-AdAQF29QXfohymtFo7DAJVTfkiWrfPNVxlfs0vrS9Sly/FZfPBJRG308k51LNHY6lxPCdjIlxKwCGVY2kyqmKA==}
     engines: {node: '>=18.0.0'}
@@ -1249,8 +1243,6 @@ snapshots:
   strip-json-comments@3.1.1: {}
 
   tmp@0.2.7: {}
-
-  ts-pattern@5.9.2: {}
 
   tsx@4.23.16:
     dependencies:

@@ -17,6 +17,7 @@
 	"devDependencies": {
 		"@biomejs/biome": "2.6.11",
 		"@types/node": "^26.6.12",
+		"tsx": "^4.23.16",
 		"typescript": "^7.1.2"
 	},
 	"dependencies": {
@@ -24,8 +25,6 @@
 		"fflate": "^0.8.4",
 		"gtfs-realtime-bindings": "^3.0.0",
 		"hono": "^5.0.3",
-		"hono-rate-limiter": "^0.5.5",
-		"ts-pattern": "^5.9.2",
-		"tsx": "^4.23.16"
+		"hono-rate-limiter": "^0.5.5"
 	}
 }

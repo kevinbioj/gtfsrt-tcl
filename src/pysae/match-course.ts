@@ -1,7 +1,25 @@
-import { PYSAE_DRIFT_TOLERANCE, PYSAE_MATCH_TOLERANCE, PYSAE_SIBLING_STOP_DISTANCE } from "../config.js";
-import { normalizeStopName, type StaticGtfs, type TripStop } from "../gtfs-rt/use-static-gtfs.js";
+import type { Gtfs, Trip, TripStop } from "../gtfs/gtfs.js";
 import { haversine } from "../utils/geometry.js";
-import type { PysaeStop } from "./static-gtfs.js";
+
+/**
+ * Écart toléré, en secondes, entre l'horaire théorique d'un arrêt selon Pysae et selon TCL pour y voir
+ * le même passage. Les deux GTFS ne sont pas de la même version : à une minute ou deux près, c'est le
+ * même horaire ; au-delà, c'est une autre course.
+ */
+const MATCH_TOLERANCE = Temporal.Duration.from({ minutes: 2 }).total("seconds");
+/**
+ * Écart toléré, en secondes, une fois la course retrouvée, pour y rattacher ses autres arrêts : passé un
+ * arrêt que seule une version dessert, tout le reste de la course peut se décaler de plusieurs minutes.
+ */
+const DRIFT_TOLERANCE = Temporal.Duration.from({ minutes: 15 }).total("seconds");
+/**
+ * Distance, en kilomètres, en deçà de laquelle deux quais de même nom sont le même arrêt : Pysae
+ * place parfois un terminus sur le quai d'en face de celui que TCL dessert.
+ */
+const SIBLING_STOP_DISTANCE = 0.3;
+
+/** Les deux GTFS à rapprocher. */
+export type GtfsPair = { pysae: Gtfs; tcl: Gtfs };
 
 /**
  * Le tronçon d'une course Pysae qu'assure une course de TCL : celle-ci, et pour chaque arrêt Pysae
@@ -9,55 +27,13 @@ import type { PysaeStop } from "./static-gtfs.js";
  */
 export type MatchedSegment = { tripId: string; stops: Map<number, TripStop> };
 
-/** Ce qu'il faut du GTFS de TCL pour y chercher une course : ses lignes par nom, ses courses par ligne. */
-type TclIndex = { routesByName: Map<string, string[]>; routeTrips: Map<string, string[]> };
-
-const indexes = new WeakMap<StaticGtfs, TclIndex>();
-
-function tclIndex(gtfs: StaticGtfs): TclIndex {
-	let index = indexes.get(gtfs);
-	if (index !== undefined) return index;
-
-	const routesByName = new Map<string, string[]>();
-	for (const [routeId, name] of gtfs.routeNames) routesByName.set(name, [...(routesByName.get(name) ?? []), routeId]);
-	const routeTrips = new Map<string, string[]>();
-	for (const [tripId, { routeId }] of gtfs.trips) {
-		const trips = routeTrips.get(routeId);
-		if (trips === undefined) routeTrips.set(routeId, [tripId]);
-		else trips.push(tripId);
-	}
-
-	index = { routesByName, routeTrips };
-	indexes.set(gtfs, index);
-	return index;
-}
-
-/**
- * Les lignes de TCL qui portent le nom d'une ligne Pysae. Les lignes scolaires y perdent parfois leur
- * préfixe (« 767 » pour « JD767 ») ; `aliases` couvre le reste (« N81 » pour « N181 »).
- */
-export function tclRoutesNamed(gtfs: StaticGtfs, name: string, aliases: Readonly<Record<string, string>>): string[] {
-	const { routesByName } = tclIndex(gtfs);
-	const alias = aliases[name];
-	const names = alias !== undefined ? [alias] : [name, `JD${name}`];
-	return names.flatMap((candidate) => routesByName.get(candidate) ?? []);
-}
-
-/** Les courses de ces lignes que l'un de ces services assure. */
-export function tripsOf(gtfs: StaticGtfs, routeIds: readonly string[], services: ReadonlySet<string>): string[] {
-	const { routeTrips } = tclIndex(gtfs);
-	return routeIds.flatMap((routeId) =>
-		(routeTrips.get(routeId) ?? []).filter((tripId) => services.has(gtfs.trips.get(tripId)?.serviceId ?? "")),
-	);
-}
-
 /**
  * Retrouve dans le GTFS de TCL, parmi `candidates`, la ou les courses que décrit l'horaire Pysae
  * `stops`. Les deux GTFS partagent leurs arrêts mais pas leurs identifiants de course, et pas
  * toujours leur découpage : c'est le passage aux mêmes arrêts, aux mêmes heures, qui les rapproche.
  *
  * La course retenue est celle qui reprend le plus d'arrêts de l'horaire Pysae, dans l'ordre, chacun à
- * {@link PYSAE_MATCH_TOLERANCE} près (cf. `align`). Ses autres arrêts s'y rattachent ensuite plus
+ * {@link MATCH_TOLERANCE} près (cf. `align`). Ses autres arrêts s'y rattachent ensuite plus
  * largement (cf. `realign`), et il lui en faut alors au moins la moitié : en deçà, ce n'est qu'une
  * course qui croise la même rue à la même heure.
  *
@@ -72,20 +48,20 @@ export function tripsOf(gtfs: StaticGtfs, routeIds: readonly string[], services:
  * au même horaire.
  */
 export function matchCourse(
-	gtfs: StaticGtfs,
-	stops: readonly PysaeStop[],
-	candidates: readonly string[],
+	pair: GtfsPair,
+	stops: readonly TripStop[],
+	candidates: readonly (readonly [tripId: string, trip: Trip])[],
 	pysaeTripId: string,
 ): MatchedSegment[] {
 	const segments: MatchedSegment[] = [];
 	const used = new Set<string>();
-	const pending: { stops: readonly PysaeStop[]; minimum: number }[] = [{ stops, minimum: Math.min(stops.length, 2) }];
+	const pending: { stops: readonly TripStop[]; minimum: number }[] = [{ stops, minimum: Math.min(stops.length, 2) }];
 
 	for (let run = pending.shift(); run !== undefined; run = pending.shift()) {
 		const best = bestCandidate(
-			gtfs,
+			pair,
 			run.stops,
-			candidates.filter((tripId) => !used.has(tripId)),
+			candidates.filter(([tripId]) => !used.has(tripId)),
 			pysaeTripId,
 		);
 		if (best === undefined || best.stops.size < Math.max(run.minimum, run.stops.length / 2)) continue;
@@ -113,20 +89,17 @@ export function matchCourse(
 type Candidate = { tripId: string; stops: Map<number, TripStop>; score: number; deviation: number };
 
 function bestCandidate(
-	gtfs: StaticGtfs,
-	stops: readonly PysaeStop[],
-	candidates: readonly string[],
+	pair: GtfsPair,
+	stops: readonly TripStop[],
+	candidates: readonly (readonly [tripId: string, trip: Trip])[],
 	pysaeTripId: string,
 ): Candidate | undefined {
 	let best: Candidate | undefined;
-	for (const tripId of candidates) {
-		const schedule = gtfs.tripStopSequences.get(tripId);
-		if (schedule === undefined) continue;
-
-		const aligned = align(gtfs, stops, schedule);
+	for (const [tripId, { stops: schedule }] of candidates) {
+		const aligned = align(pair, stops, schedule);
 		if (aligned.stops.size === 0) continue;
 
-		const candidate = { ...aligned, tripId, stops: realign(gtfs, stops, schedule, aligned.stops) };
+		const candidate = { ...aligned, tripId, stops: realign(pair, stops, schedule, aligned.stops) };
 		if (best === undefined || isBetter(candidate, best, pysaeTripId)) best = candidate;
 	}
 	return best;
@@ -151,12 +124,11 @@ function sharedSuffix(a: string, b: string): number {
 /**
  * Aligne l'horaire Pysae sur celui d'une course de TCL : chaque arrêt Pysae y retrouve, dans l'ordre,
  * le premier arrêt suivant desservi à la même heure — au même quai, ou à son vis-à-vis, qui compte
- * moitié moins (cf. `placeWeight`). L'heure se compare à l'arrivée comme au départ Pysae : un
- * terminus de boucle est l'arrivée de l'aller et le départ du retour.
+ * moitié moins (cf. `placeWeight`).
  */
 function align(
-	gtfs: StaticGtfs,
-	stops: readonly PysaeStop[],
+	pair: GtfsPair,
+	stops: readonly TripStop[],
 	schedule: readonly TripStop[],
 ): { stops: Map<number, TripStop>; score: number; deviation: number } {
 	const matched = new Map<number, TripStop>();
@@ -167,10 +139,10 @@ function align(
 	for (const stop of stops) {
 		for (let index = cursor; index < schedule.length; index += 1) {
 			const candidate = schedule[index] as TripStop;
-			const gap = Math.min(timeGap(candidate.arrival, stop.arrival), timeGap(candidate.arrival, stop.departure));
-			if (gap > PYSAE_MATCH_TOLERANCE) continue;
+			const gap = timeGap(candidate, stop);
+			if (gap > MATCH_TOLERANCE) continue;
 
-			const weight = placeWeight(gtfs, candidate.stopId, stop);
+			const weight = placeWeight(pair, candidate.stopId, stop.stopId);
 			if (weight === 0) continue;
 
 			matched.set(stop.stopSequence, candidate);
@@ -187,21 +159,21 @@ function align(
 /**
  * Rattache à la course de TCL les arrêts Pysae que l'alignement a laissés de côté, pour peu qu'elle
  * les desserve à leur place — entre les arrêts qui encadrent chacun — et à
- * {@link PYSAE_DRIFT_TOLERANCE} près. Les deux versions de l'horaire divergent parfois en cours de
+ * {@link DRIFT_TOLERANCE} près. Les deux versions de l'horaire divergent parfois en cours de
  * route : celle de Pysae dessert un arrêt de plus, et toute la fin de la course passe sept minutes
  * plus tard que chez TCL ; ou TCL a décalé ses horaires de quelques minutes après le premier arrêt. Ce
  * sont pourtant les mêmes arrêts, et Pysae y annonce des instants, non des retards : ils valent pour
  * la course de TCL.
  */
 function realign(
-	gtfs: StaticGtfs,
-	stops: readonly PysaeStop[],
+	pair: GtfsPair,
+	stops: readonly TripStop[],
 	schedule: readonly TripStop[],
 	anchors: ReadonlyMap<number, TripStop>,
 ): Map<number, TripStop> {
 	const matched = new Map(anchors);
 	const indexOf = new Map(schedule.map(({ stopSequence }, index) => [stopSequence, index]));
-	const anchorIndex = (stop: PysaeStop) => {
+	const anchorIndex = (stop: TripStop) => {
 		const anchor = anchors.get(stop.stopSequence);
 		return anchor === undefined ? undefined : indexOf.get(anchor.stopSequence);
 	};
@@ -225,12 +197,8 @@ function realign(
 
 		for (let index = lower + 1; index < upper; index += 1) {
 			const candidate = schedule[index] as TripStop;
-			if (
-				Math.min(timeGap(candidate.arrival, stop.arrival), timeGap(candidate.arrival, stop.departure)) >
-				PYSAE_DRIFT_TOLERANCE
-			)
-				continue;
-			if (placeWeight(gtfs, candidate.stopId, stop) === 0) continue;
+			if (timeGap(candidate, stop) > DRIFT_TOLERANCE) continue;
+			if (placeWeight(pair, candidate.stopId, stop.stopId) === 0) continue;
 
 			matched.set(stop.stopSequence, candidate);
 			lower = index;
@@ -241,36 +209,45 @@ function realign(
 	return matched;
 }
 
-/** L'écart entre deux horaires, infini si l'un manque. */
-function timeGap(a: number, b: number): number {
-	const gap = Math.abs(a - b);
-	return Number.isNaN(gap) ? Number.POSITIVE_INFINITY : gap;
+/**
+ * L'écart entre deux passages, infini si l'un n'a pas d'heure. L'arrivée de TCL se compare à l'arrivée
+ * comme au départ Pysae : un terminus de boucle est l'arrivée de l'aller et le départ du retour.
+ */
+function timeGap(tclStop: TripStop, pysaeStop: TripStop): number {
+	const gaps = [pysaeStop.arrival, pysaeStop.departure].map((time) => Math.abs(tclStop.arrival - time));
+	return Math.min(...gaps.filter(Number.isFinite));
 }
 
 /**
  * Le quai de TCL est-il l'arrêt Pysae ? 2 s'il en porte l'identifiant, 1 s'il en est le vis-à-vis —
- * même nom, à moins de {@link PYSAE_SIBLING_STOP_DISTANCE} —, 0 sinon.
+ * même nom, à moins de {@link SIBLING_STOP_DISTANCE} —, 0 sinon.
  *
  * Pysae reprend les identifiants de TCL, mais crée parfois ses propres arrêts sous des identifiants
  * que TCL donne à d'autres : « 20 » est un report à Meyzieu chez l'un, Acacias chez l'autre, à seize
  * kilomètres. Un même identifiant ne vaut donc qu'au même endroit. Quant au vis-à-vis, c'est souvent
  * le quai d'en face, ou le terminus que Pysae a recréé sous son propre identifiant.
  */
-function placeWeight(gtfs: StaticGtfs, tclStopId: string, stop: PysaeStop): number {
-	const tclPosition = gtfs.stopCoordinates.get(tclStopId);
-	const pysaePosition = stop.position ?? gtfs.stopCoordinates.get(stop.stopId);
-	const near =
-		tclPosition === undefined || pysaePosition === undefined
-			? undefined
-			: haversine(tclPosition, pysaePosition) <= PYSAE_SIBLING_STOP_DISTANCE;
-	if (tclStopId === stop.stopId) return near === false ? 0 : 2;
+function placeWeight({ pysae, tcl }: GtfsPair, tclStopId: string, pysaeStopId: string): number {
+	const tclStop = tcl.stops.get(tclStopId);
+	const pysaeStop = pysae.stops.get(pysaeStopId);
+	const namesake = tcl.stops.get(pysaeStopId);
 
-	const tclName = gtfs.stopNames.get(tclStopId);
-	const pysaeName = stop.name ?? gtfs.stopNames.get(stop.stopId);
-	return near &&
-		tclName !== undefined &&
-		pysaeName !== undefined &&
-		normalizeStopName(tclName) === normalizeStopName(pysaeName)
-		? 1
-		: 0;
+	const tclPosition = tclStop?.position;
+	const pysaePosition = pysaeStop?.position ?? namesake?.position;
+	const distance = tclPosition && pysaePosition ? haversine(tclPosition, pysaePosition) : undefined;
+
+	if (tclStopId === pysaeStopId) return distance === undefined || distance <= SIBLING_STOP_DISTANCE ? 2 : 0;
+	if (distance === undefined || distance > SIBLING_STOP_DISTANCE) return 0;
+	const tclName = normalizeStopName(tclStop?.name ?? "");
+	return tclName === normalizeStopName(pysaeStop?.name ?? namesake?.name ?? "") ? 1 : 0;
+}
+
+/** Les deux GTFS n'écrivent pas les noms d'arrêt avec la même casse, ni les mêmes accents. */
+function normalizeStopName(name: string): string {
+	return name
+		.normalize("NFD")
+		.replace(/\p{M}/gu, "")
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, " ")
+		.trim();
 }

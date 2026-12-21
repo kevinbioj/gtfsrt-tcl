@@ -1,104 +1,57 @@
-export type Siri<T> = {
-	Siri: {
-		ServiceDelivery: {
-			ResponseTimestamp: string;
-			ProducerRef: {
-				value: string;
-			};
-			ResponseMessageIdentifier: {
-				value: string;
-			};
-			MoreData: boolean;
-		} & T;
-	};
-};
+export type Siri<T> = { Siri: { ServiceDelivery: T } };
 
 export type EstimatedTimetableResponse = {
 	EstimatedTimetableDelivery: Array<{
-		EstimatedJourneyVersionFrame: Array<{
-			EstimatedVehicleJourney: Array<{
-				RecordedAtTime: string;
-				LineRef: {
-					value: string;
-				};
-				DirectionRef: {
-					value: "inbound" | "outbound";
-				};
-				FramedVehicleJourneyRef: {
-					DataFrameRef: {
-						value: string;
-					};
-					DatedVehicleJourneyRef: string;
-				};
-				Cancellation: boolean;
-				JourneyPatternRef: {
-					value: string;
-				};
-				DestinationRef: {
-					value: string;
-				};
-				DataSource: string;
-				EstimatedCalls: {
-					EstimatedCall: Array<{
-						StopPointRef?: {
-							value: string;
-						};
-						Order: number;
-						Cancellation: boolean;
-						AimedArrivalTime: string;
-						ExpectedArrivalTime?: string;
-						AimedDepartureTime: string;
-						ExpectedDepartureTime?: string;
-					}>;
-				};
-			}>;
+		EstimatedJourneyVersionFrame?: Array<{
+			EstimatedVehicleJourney?: Array<EstimatedVehicleJourney>;
 		}>;
 	}>;
+};
+
+export type EstimatedVehicleJourney = {
+	RecordedAtTime: string;
+	LineRef: { value: string };
+	DirectionRef: { value: "inbound" | "outbound" };
+	FramedVehicleJourneyRef: { DatedVehicleJourneyRef: string };
+	EstimatedCalls: { EstimatedCall: Array<EstimatedCall> };
+};
+
+export type EstimatedCall = {
+	StopPointRef?: { value: string };
+	Order: number;
+	AimedArrivalTime: string;
+	ExpectedArrivalTime?: string;
+	AimedDepartureTime: string;
+	ExpectedDepartureTime?: string;
 };
 
 export type VehicleMonitoringResponse = {
 	VehicleMonitoringDelivery: Array<{
-		VehicleActivity: Array<{
-			ValidUntilTime: string;
-			VehicleMonitoringRef: {
-				value: string;
-			};
-			MonitoredVehicleJourney: {
-				LineRef: {
-					value: string;
-				};
-				DirectionRef: {
-					value: "inbound" | "outbound";
-				};
-				FramedVehicleJourneyRef: {
-					DataFrameRef: {
-						value: string;
-					};
-					DatedVehicleJourneyRef: string;
-				};
-				VehicleLocation: {
-					Longitude: number;
-					Latitude: number;
-				};
-				Occupancy?: string;
-				Bearing: number;
-				VehicleRef: {
-					value: string;
-				};
-				Delay: string;
-				/** `IN_PROGRESS`, `AT_ORIGIN`… — absent pour certains véhicules, les tramways notamment. */
-				VehicleStatus?: string;
-				MonitoredCall: {
-					AimedDepartureTime: string;
-					StopPointRef: {
-						value: string;
-					};
-					Order: number;
-				};
-			};
-			RecordedAtTime: string;
-		}>;
+		VehicleActivity?: Array<VehicleActivity>;
 	}>;
+};
+
+export type VehicleActivity = {
+	RecordedAtTime: string;
+	VehicleMonitoringRef: { value: string };
+	MonitoredVehicleJourney: {
+		LineRef: { value: string };
+		DirectionRef: { value: "inbound" | "outbound" };
+		FramedVehicleJourneyRef: { DatedVehicleJourneyRef: string };
+		VehicleLocation: { Longitude: number; Latitude: number };
+		Occupancy?: string;
+		Bearing: number;
+		Delay?: string;
+		/** `IN_PROGRESS`, `AT_ORIGIN`… — absent pour certains véhicules, les tramways notamment. */
+		VehicleStatus?: string;
+		MonitoredCall: MonitoredCall;
+	};
+};
+
+export type MonitoredCall = {
+	AimedDepartureTime: string;
+	StopPointRef: { value: string };
+	Order: number;
 };
 
 export type SituationExchangeResponse = {
@@ -116,20 +69,17 @@ export type SituationExchangeResponse = {
  */
 export type PtSituationElement = {
 	SituationNumber: { value: string };
-	Version?: { value: number };
-	CreationTime?: string;
 	ValidityPeriod?: Array<{ StartTime?: string; EndTime?: string }>;
 	Description?: Array<{ value: string; lang?: string }>;
 	Summary?: Array<{ value: string; lang?: string }>;
 	References?: {
-		RelatedToRef?: Array<{ SituationNumber?: { value: string }; CreationTime?: string }>;
+		RelatedToRef?: Array<{ SituationNumber?: { value: string } }>;
 	};
 	Consequences?: {
 		Consequence?: Array<{
 			Affects?: {
 				Networks?: {
 					AffectedNetwork?: Array<{
-						NetworkRef?: { value: string };
 						AffectedLine?: Array<{ LineRef: { value: string } }>;
 					}>;
 				};

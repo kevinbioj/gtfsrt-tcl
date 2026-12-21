@@ -1,4 +1,8 @@
-const operatorByLine: Record<string, string> = {
+/** L'exploitant d'une ligne — ou, pour une ligne que deux se partagent, ce qui le déduit du numéro de parc. */
+type LineOperator = string | ((vehicleNumber: string) => string);
+
+/** `route_id` → exploitant. Le nom commercial suit en commentaire quand l'identifiant ne le dit pas. */
+const lineOperators: Record<string, LineOperator> = {
 	A: "RD_LYON",
 	B: "RD_LYON",
 	C: "RD_LYON",
@@ -15,7 +19,7 @@ const operatorByLine: Record<string, string> = {
 	RX: "RD_LYON",
 	TB11: "KEOLIS_LYON",
 	TB12: "KEOLIS_LYON",
-	NAVI1: "RD_FLUVIAL_LYON",
+	"7601": "RD_FLUVIAL_LYON", // NAVI1
 	C1: "KEOLIS_LYON",
 	C2: "KEOLIS_LYON",
 	C4: "KEOLIS_LYON",
@@ -43,12 +47,12 @@ const operatorByLine: Record<string, string> = {
 	C27: "KEOLIS_LYON",
 	C200: "COURRIERS_RHODANIENS",
 	C201: "COURRIERS_RHODANIENS",
-	C202: "KEOLIS_AUTOCARS_PLANCHE",
-	C203: "MAISAVIA",
-	C204: "KEOLIS_AUTOCARS_PLANCHE",
-	C205: "TRANSDEV_RHONE_ALPES",
+	"4252": "KEOLIS_AUTOCARS_PLANCHE", // C202
+	"4226": "MAISAVIA", // C203
+	"5138": "KEOLIS_AUTOCARS_PLANCHE", // C204
+	"3087": "TRANSDEV_RHONE_ALPES", // C205
 	"31": "KEOLIS_LYON",
-	"32": "KEOLIS_LYON",
+	"32B": "KEOLIS_LYON", // 32
 	"33": "KEOLIS_LYON",
 	"34": "KEOLIS_LYON",
 	"35": "KEOLIS_LYON",
@@ -155,42 +159,42 @@ const operatorByLine: Record<string, string> = {
 	"148": "KEOLIS_LYON",
 	"149": "COURRIERS_RHODANIENS",
 	"150": "KEOLIS_LYON",
-	"151": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"152": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"153": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"154": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"155": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"156": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS",
-	"161": "MAISAVIA",
-	"164": "TRANSDEV_RHONE_ALPES",
-	"165": "TRANSDEV_RHONE_ALPES",
-	"211": "TRANSDEV_RHONE_ALPES",
-	"212": "CARS_FAURE",
-	"213": "TRANSDEV_RHONE_ALPES",
-	"214": "TRANSDEV_RHONE_ALPES",
-	"215": "TRANSDEV_RHONE_ALPES",
-	"216": "TRANSDEV_RHONE_ALPES",
-	"217": "TRANSDEV_RHONE_ALPES",
-	"218": "KEOLIS_AUTOCARS_PLANCHE",
-	"219": "MAISAVIA",
-	"220": "TRANSDEV_RHONE_ALPES",
-	"222": "KEOLIS_AUTOCARS_PLANCHE",
+	"6025": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 151
+	"6026": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 152
+	"6027": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 153
+	"6028": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 154
+	"6029": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 155
+	"6030": "TRANSDEV_VILLEFRANCHE_BEAUJOLAIS", // 156
+	"5005": "MAISAVIA", // 161
+	"2081": "TRANSDEV_RHONE_ALPES", // 164
+	"3084": "TRANSDEV_RHONE_ALPES", // 165
+	"3080": "TRANSDEV_RHONE_ALPES", // 211
+	"3081": "CARS_FAURE", // 212
+	"3082": "TRANSDEV_RHONE_ALPES", // 213
+	"3083": "TRANSDEV_RHONE_ALPES", // 214
+	"5000": "TRANSDEV_RHONE_ALPES", // 215
+	"2080": "TRANSDEV_RHONE_ALPES", // 216
+	"2001": "TRANSDEV_RHONE_ALPES", // 217
+	"5003": "KEOLIS_AUTOCARS_PLANCHE", // 218
+	"5004": "MAISAVIA", // 219
+	"3085": "TRANSDEV_RHONE_ALPES", // 220
+	"4131": "KEOLIS_AUTOCARS_PLANCHE", // 222
 	"230": "COURRIERS_RHODANIENS",
-	"231": "KEOLIS_AUTOCARS_PLANCHE",
+	"5001": "KEOLIS_AUTOCARS_PLANCHE", // 231
 	"232": "COURRIERS_RHODANIENS",
-	"235": "MAISAVIA",
-	"236": "TRANSDEV_RHONE_ALPES",
-	// "237" : cas spécial, voir getOperatorByLine
-	"238": "MAISAVIA",
-	"239": "TRANSDEV_RHONE_ALPES",
-	"240": "KEOLIS_AUTOCARS_PLANCHE",
-	"241": "TRANSDEV_RHONE_ALPES",
-	"243": "MAISAVIA",
-	"245": "TRANSDEV_RHONE_ALPES",
-	"247": "KEOLIS_AUTOCARS_PLANCHE",
+	"5007": "MAISAVIA", // 235
+	"5008": "TRANSDEV_RHONE_ALPES", // 236
+	"2002": (vehicleNumber) => (/^[12]\d{5}/.test(vehicleNumber) ? "KEOLIS_AUTOCARS_PLANCHE" : "TRANSDEV_RHONE_ALPES"), // 237
+	"5009": "MAISAVIA", // 238
+	"2003": "TRANSDEV_RHONE_ALPES", // 239
+	"2004": "KEOLIS_AUTOCARS_PLANCHE", // 240
+	"4132": "TRANSDEV_RHONE_ALPES", // 241
+	"4133": "MAISAVIA", // 243
+	"3086": "TRANSDEV_RHONE_ALPES", // 245
+	"4134": "KEOLIS_AUTOCARS_PLANCHE", // 247
 	"248": "COURRIERS_RHODANIENS",
-	"265": "AUTOCARS_VALLEE_AZERGUES",
-	"285": "MAISAVIA",
+	"2006": "AUTOCARS_VALLEE_AZERGUES", // 265
+	"4135": "MAISAVIA", // 285
 	BR60: "KEOLIS_LYON",
 	N180: "KEOLIS_LYON",
 	N181: "CARS_FAURE",
@@ -227,14 +231,7 @@ const operatorByLine: Record<string, string> = {
 	BRT7: "KEOLIS_LYON",
 };
 
-export function getOperatorByLine(lineNumber: string, vehicleRef: string) {
-	if (lineNumber === "237") {
-		if (/^(1|2)\d{5}/.test(vehicleRef)) {
-			return "KEOLIS_AUTOCARS_PLANCHE";
-		}
-
-		return "TRANSDEV_RHONE_ALPES";
-	}
-
-	return operatorByLine[lineNumber];
+export function operatorOf(routeId: string | undefined, vehicleNumber: string): string {
+	const operator = lineOperators[routeId ?? ""] ?? "INCONNU";
+	return typeof operator === "string" ? operator : operator(vehicleNumber);
 }

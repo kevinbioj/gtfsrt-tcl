@@ -1,45 +1,28 @@
 import GtfsRealtime from "gtfs-realtime-bindings";
 
-import { SERVICE_ALERTS_INTERVAL } from "../config.js";
-import type { PtSituationElement } from "../siri-lite/responses.js";
-import { fetchSituationExchange } from "../siri-lite/situation-exchange.js";
-import { parseSiriRef } from "../utils/parse-siri.js";
-import type { StaticGtfs } from "./use-static-gtfs.js";
-
-type FeedEntity = GtfsRealtime.transit_realtime.IFeedEntity;
+import { alertEntityId, type FeedEntity } from "../feed/realtime.js";
+import { type Gtfs, routesNamed } from "../gtfs/gtfs.js";
+import { fetchSituations } from "./client.js";
+import { parseSiriRef } from "./refs.js";
+import type { PtSituationElement } from "./responses.js";
 
 /** Longueur au-delà de laquelle un titre tiré de la description est coupé. */
 const HEADER_MAX_LENGTH = 100;
 
-/**
- * Les infos trafic de TCL, relevées chaque minute dans le Situation Exchange de SIRI Lite et
- * republiées telles que la source les donne (cf. {@link toAlertEntities}). `onUpdate` suit chaque
- * relevé réussi ; un relevé en échec garde le précédent.
- */
-export function useServiceAlerts(staticGtfs: { readonly data: StaticGtfs }, onUpdate: () => void) {
-	const resource = { entities: [] as FeedEntity[] };
+/** Les infos trafic de TCL, tirées du Situation Exchange de SIRI Lite. */
+export function createServiceAlerts() {
+	let entities: FeedEntity[] = [];
 
-	async function loop() {
-		const startedAt = Date.now();
-		try {
-			// Sans le GTFS de TCL, aucune ligne ne se reconnaît : autant attendre qu'il soit là.
-			if (staticGtfs.data.trips.size > 0) {
-				const payload = await fetchSituationExchange();
-				const situations = payload.Siri.ServiceDelivery.SituationExchangeDelivery.flatMap(
-					({ Situations }) => Situations?.PtSituationElement ?? [],
-				);
-				resource.entities = toAlertEntities(situations, staticGtfs.data);
-				console.log(`✓ Processed ${resource.entities.length} service alerts.`);
-				onUpdate();
-			}
-		} catch (cause) {
-			console.error("✘ Unable to update service alerts, keeping the previous ones.", cause);
-		}
-		setTimeout(loop, Math.max(SERVICE_ALERTS_INTERVAL - (Date.now() - startedAt), 5_000));
-	}
-	void loop();
+	return {
+		get entities(): readonly FeedEntity[] {
+			return entities;
+		},
 
-	return resource;
+		async refresh(gtfs: Gtfs): Promise<void> {
+			entities = toAlertEntities(await fetchSituations(), gtfs);
+			console.log(`✓ Processed ${entities.length} service alerts.`);
+		},
+	};
 }
 
 /**
@@ -53,11 +36,8 @@ export function useServiceAlerts(staticGtfs: { readonly data: StaticGtfs }, onUp
  *    qui n'en cite aucune autre ;
  *  - la source ne dit ni sens, ni cause, ni effet.
  */
-export function toAlertEntities(situations: readonly PtSituationElement[], gtfs: StaticGtfs): FeedEntity[] {
+function toAlertEntities(situations: readonly PtSituationElement[], gtfs: Gtfs): FeedEntity[] {
 	const grouped = Map.groupBy(situations, alertNumberOf);
-
-	const routeByName = new Map<string, string>();
-	for (const [routeId, name] of gtfs.routeNames) if (!routeByName.has(name)) routeByName.set(name, routeId);
 
 	const entities: FeedEntity[] = [];
 	const unknownLines = new Set<string>();
@@ -66,7 +46,7 @@ export function toAlertEntities(situations: readonly PtSituationElement[], gtfs:
 		const routeIds = new Set<string>();
 		for (const lineRef of group.flatMap(lineRefsOf)) {
 			const lineId = parseSiriRef(lineRef) ?? lineRef;
-			const routeId = gtfs.routeNames.has(lineId) ? lineId : routeByName.get(lineId);
+			const routeId = gtfs.routes.has(lineId) ? lineId : routesNamed(gtfs, lineId)[0];
 			if (routeId === undefined) unknownLines.add(lineId);
 			else routeIds.add(routeId);
 		}
@@ -75,7 +55,7 @@ export function toAlertEntities(situations: readonly PtSituationElement[], gtfs:
 		const stopIds = new Set(
 			group.flatMap(stopRefsOf).flatMap((stopRef) => {
 				const stopId = parseSiriRef(stopRef);
-				return stopId !== undefined && gtfs.stopNames.has(stopId) ? [stopId] : [];
+				return stopId !== undefined && gtfs.stops.has(stopId) ? [stopId] : [];
 			}),
 		);
 
@@ -94,13 +74,13 @@ export function toAlertEntities(situations: readonly PtSituationElement[], gtfs:
 		const period = timeRangeOf(group[0]?.ValidityPeriod?.[0]);
 
 		entities.push({
-			id: `SA:${alertNumber}`,
+			id: alertEntityId(alertNumber),
 			alert: {
 				activePeriod: period,
 				communicationPeriod: period,
 				impactPeriod: period,
 				informedEntity: [
-					...[...routeIds].map((routeId) => ({ agencyId: gtfs.routeAgencies.get(routeId), routeId })),
+					...[...routeIds].map((routeId) => ({ agencyId: gtfs.routes.get(routeId)?.agencyId, routeId })),
 					...[...stopIds].map((stopId) => ({ stopId })),
 				],
 				cause: GtfsRealtime.transit_realtime.Alert.Cause.UNKNOWN_CAUSE,
@@ -185,7 +165,7 @@ function plainText(html: string): string {
  */
 const GLUED_SENTENCE = /(?<=[a-zà-ÿ)»])[.!?](?=[A-ZÀ-Ý0-9])|(?<=[0-9])[.!?](?=[A-ZÀ-Ý])/gu;
 
-/** Un titre court, débarrassé des séparateurs qui le terminent (« Déviée deux sens - »). */
+/** Les titres courts de la source se terminent parfois par un séparateur (« Déviée deux sens - »). */
 function cleanHeader(text: string): string {
 	return text.replace(/[\s\-–—:]+$/u, "");
 }
